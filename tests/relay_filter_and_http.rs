@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -8,9 +9,13 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 
 use sol_quic_jet::filter::{
-    COMPUTE_BUDGET_PROGRAM_ID_STR, IQLABS_PROGRAM_ID_STR, write_short_u16,
+    COMPUTE_BUDGET_PROGRAM_ID_STR, DEFAULT_DEDUP_MAX_ENTRIES, DEFAULT_DEDUP_TTL,
+    IQLABS_PROGRAM_ID_STR, write_short_u16,
 };
-use sol_quic_jet::relay::{RelayConfig, RelayModeConfig, RelayServer, encode_binary_bundle};
+use sol_quic_jet::relay::{
+    RelayConfig, RelayModeConfig, RelayServer, StageConfig, encode_binary_bundle,
+    validate_loopback_surfpool_url,
+};
 use sol_quic_jet::txv1::{
     AccountMeta, Instruction, MAX_TX_V1_SIZE, Pubkey, TxV1Config, build_v1_transaction,
     decode_bs58_32,
@@ -565,6 +570,9 @@ async fn relay_returns_429_when_inflight_semaphore_saturated() {
         max_body_bytes: 4_194_304,
         max_inflight_requests: 1,
         capture_mock_payloads: false,
+        stage: None,
+        dedup_ttl: Duration::ZERO,
+        dedup_max_entries: DEFAULT_DEDUP_MAX_ENTRIES,
     })
     .await
     .unwrap();
@@ -700,6 +708,9 @@ async fn relay_mainnet_dry_run_warms_leaders_and_never_sends_txs() {
         max_body_bytes: 1_048_576,
         max_inflight_requests: 8,
         capture_mock_payloads: false,
+        stage: None,
+        dedup_ttl: DEFAULT_DEDUP_TTL,
+        dedup_max_entries: DEFAULT_DEDUP_MAX_ENTRIES,
     })
     .await
     .unwrap();
@@ -753,4 +764,265 @@ async fn relay_mainnet_dry_run_warms_leaders_and_never_sends_txs() {
     server.shutdown().await;
     mock_leader.shutdown();
     rpc_task.abort();
+}
+
+#[test]
+fn surfpool_rpc_strictly_refuses_non_loopback_urls() {
+    for bad in [
+        "https://api.mainnet-beta.solana.com",
+        "http://api.mainnet-beta.solana.com:8899",
+        "http://192.168.1.50:8899",
+        "http://10.0.0.5:8899",
+        "http://0.0.0.0:8899",
+        "http://localhost.evil.com:8899",
+        "https://127.0.0.1:18899",
+        "http://user:pass@127.0.0.1:18899",
+    ] {
+        assert!(
+            validate_loopback_surfpool_url(bad).is_err(),
+            "non-loopback or unsafe URL must be refused: {bad}"
+        );
+    }
+
+    for good in [
+        "http://127.0.0.1:18899",
+        "http://localhost:18899",
+        "http://[::1]:18899",
+    ] {
+        assert!(
+            validate_loopback_surfpool_url(good).is_ok(),
+            "loopback URL should be accepted: {good}"
+        );
+    }
+
+    let bin = env!("CARGO_BIN_EXE_sol-quic-jet");
+    let output = Command::new(bin)
+        .args(["relay", "--surfpool-rpc", "https://api.mainnet-beta.solana.com"])
+        .output()
+        .expect("spawn sol-quic-jet binary");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("REFUSED"),
+        "expected REFUSED error for non-loopback --surfpool-rpc, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn relay_ed25519_reject_403_dedup_ttl_and_bounded_stage_dir() {
+    let stage_root = std::env::temp_dir().join(format!(
+        "sol_quic_jet_stage_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = RelayConfig::local_mock(localhost_ephemeral(), 2);
+    cfg.endpoints = 2;
+    cfg.fanout = 2;
+    cfg.dedup_ttl = Duration::from_millis(180);
+    cfg.stage = Some(StageConfig {
+        dir: stage_root.clone(),
+        max_files: 2,
+        max_bytes: 32 * 1024,
+    });
+    let server = RelayServer::start(cfg).await.unwrap();
+    let base = format!("http://{}", server.bound_addr());
+    let http = reqwest::Client::new();
+
+    let signer = SigningKey::from_bytes(&[0x91; 32]);
+    let session = [0x82; 32];
+    let session_b58 = bs58::encode(session).into_string();
+    let tx0 = make_post_chunk_txv1(&signer, session, [0x11; 32], 0, "chunk-zero-data");
+    let tx1 = make_post_chunk_txv1(&signer, session, [0x11; 32], 1, "chunk-one-data");
+    let tx2 = make_post_chunk_txv1(&signer, session, [0x11; 32], 2, "chunk-two-over-quota");
+
+    // 1. Tampered Ed25519 signature -> HTTP 403 InvalidSignature, 0 sent, 0 staged.
+    let mut bad_sig = tx0.to_vec();
+    let last = bad_sig.len() - 1;
+    bad_sig[last] ^= 0x42;
+    let r = http
+        .post(format!("{base}/tpu/blast"))
+        .header("Content-Type", "application/octet-stream")
+        .body(encode_binary_bundle(&[Bytes::from(bad_sig)]).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let err_body: Value = r.json().await.unwrap();
+    assert_eq!(err_body["reason"], "InvalidSignature");
+    assert_eq!(server.mock_total_streams_and_bytes(), (0, 0));
+    assert!(!stage_root.join(&session_b58).join("0.tx").exists());
+
+    // 2. Valid tx0 -> 200 OK, staged byte-exact to <stage-dir>/<session>/0.tx.
+    let r = http
+        .post(format!("{base}/tpu/blast"))
+        .header("Content-Type", "application/octet-stream")
+        .body(encode_binary_bundle(std::slice::from_ref(&tx0)).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["txs_blasted"], 1);
+    assert_eq!(body["txs_deduped"], 0);
+    assert_eq!(body["txs_staged"], 1);
+    assert_eq!(
+        std::fs::read(stage_root.join(&session_b58).join("0.tx")).unwrap(),
+        tx0.as_ref()
+    );
+
+    // 3. Immediate duplicate of tx0 -> skipped cleanly by recent-signature dedup.
+    let r_dup = http
+        .post(format!("{base}/tpu/blast"))
+        .header("Content-Type", "application/octet-stream")
+        .body(encode_binary_bundle(std::slice::from_ref(&tx0)).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_dup.status().as_u16(), 200);
+    let dup_body: Value = r_dup.json().await.unwrap();
+    assert_eq!(dup_body["txs_blasted"], 0);
+    assert_eq!(dup_body["txs_deduped"], 1);
+    assert_eq!(dup_body["txs_staged"], 0);
+
+    // 4. Pass-2 retry after dedup TTL expires -> accepted and blasted cleanly!
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let r_retry = http
+        .post(format!("{base}/tpu/blast"))
+        .header("Content-Type", "application/octet-stream")
+        .body(encode_binary_bundle(std::slice::from_ref(&tx0)).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_retry.status().as_u16(), 200);
+    let retry_body: Value = r_retry.json().await.unwrap();
+    assert_eq!(retry_body["txs_blasted"], 1);
+    assert_eq!(retry_body["txs_deduped"], 0);
+
+    // 5. Bounded disk quota (max_files = 2): tx1 stages (2/2), tx2 blasts but is NOT staged!
+    let r2 = http
+        .post(format!("{base}/tpu/blast"))
+        .header("Content-Type", "application/octet-stream")
+        .body(encode_binary_bundle(&[tx1.clone(), tx2]).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 200);
+    let b2: Value = r2.json().await.unwrap();
+    assert_eq!(b2["txs_blasted"], 2);
+    assert_eq!(b2["txs_staged"], 1);
+    assert_eq!(
+        std::fs::read(stage_root.join(&session_b58).join("1.tx")).unwrap(),
+        tx1.as_ref()
+    );
+    assert!(!stage_root.join(&session_b58).join("2.tx").exists());
+
+    let health: Value = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["stage_enabled"], true);
+    assert_eq!(health["staged_files"], 2);
+    assert_eq!(health["total_stage_quota_drops"], 1);
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&stage_root);
+}
+
+#[tokio::test]
+async fn relay_surfpool_rpc_mode_forwards_and_stages_verified_txs() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let stage_root = std::env::temp_dir().join(format!(
+        "sol_quic_jet_surfpool_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let received_b64: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_clone = received_b64.clone();
+    let rpc_listener = TcpListener::bind(localhost_ephemeral()).await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap();
+
+    let rpc_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = rpc_listener.accept().await {
+            let store = recv_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some(body_idx) = req.find("\r\n\r\n") {
+                    let body_str = &req[body_idx + 4..];
+                    if let Ok(v) = serde_json::from_str::<Value>(body_str)
+                        && let Some(b64) = v["params"][0].as_str()
+                    {
+                        store.lock().unwrap().push(b64.to_string());
+                    }
+                }
+                let resp_body = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": "5FakeSig11111111111111111111111111111111111111111111111111111111111111111111111111111111"
+                })
+                .to_string();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(raw.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = RelayConfig::surfpool_rpc(localhost_ephemeral(), format!("http://{rpc_addr}"));
+    cfg.stage = Some(StageConfig::new(stage_root.clone()));
+    let server = RelayServer::start(cfg).await.unwrap();
+    let base = format!("http://{}", server.bound_addr());
+    let http = reqwest::Client::new();
+
+    let signer = SigningKey::from_bytes(&[0xa3; 32]);
+    let legacy_tx = make_legacy_iqlabs_tx(&signer);
+    let session_b58 = bs58::encode([0xab; 32]).into_string();
+
+    let resp = http
+        .post(format!("{base}/tpu/blast"))
+        .header("Content-Type", "application/octet-stream")
+        .body(encode_binary_bundle(std::slice::from_ref(&legacy_tx)).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let val: Value = resp.json().await.unwrap();
+    assert_eq!(val["mode"], "surfpool-rpc");
+    assert_eq!(val["txs_blasted"], 1);
+    assert_eq!(val["txs_staged"], 1);
+    assert_eq!(val["streams_ok"], 1);
+    assert_eq!(val["streams_err"], 0);
+
+    let forwarded = received_b64.lock().unwrap().clone();
+    assert_eq!(forwarded.len(), 1);
+    assert_eq!(BASE64_STANDARD.decode(&forwarded[0]).unwrap(), legacy_tx.as_ref());
+    assert_eq!(
+        std::fs::read(stage_root.join(&session_b58).join("0.tx")).unwrap(),
+        legacy_tx.as_ref()
+    );
+
+    server.shutdown().await;
+    rpc_task.abort();
+    let _ = std::fs::remove_dir_all(&stage_root);
 }

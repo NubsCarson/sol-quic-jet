@@ -1,5 +1,8 @@
+use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -8,12 +11,16 @@ use arc_swap::ArcSwap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 
-use crate::filter::{FilterRejectReason, TxAllowlistFilter};
+use crate::filter::{
+    DEFAULT_DEDUP_MAX_ENTRIES, DEFAULT_DEDUP_TTL, FilterRejectReason, PostChunkMeta,
+    RecentSigDedup, TxAllowlistFilter, ValidatedTx,
+};
 use crate::macos_udp::UdpStatsSnapshot;
 use crate::quic::{JetQuicPool, MockTpuValidator, QuicPoolConfig};
 use crate::rpc_control::{
@@ -25,6 +32,62 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MOCK_DELIVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const STAGE_STALE_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_STAGED_CHUNK_INDEX: u32 = 100_000;
+
+/// Default maximum staged raw transaction files kept on disk when `--stage-dir` is enabled.
+pub const DEFAULT_STAGE_MAX_FILES: usize = 20_000;
+
+/// Default maximum total bytes staged on disk (128 MiB) when `--stage-dir` is enabled.
+pub const DEFAULT_STAGE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Strictly validate that a `--surfpool-rpc` URL points ONLY to local loopback HTTP.
+pub fn validate_loopback_surfpool_url(raw_url: &str) -> Result<String> {
+    let parsed = Url::parse(raw_url)
+        .with_context(|| format!("invalid --surfpool-rpc URL: {raw_url}"))?;
+    if parsed.scheme() != "http" {
+        bail!(
+            "REFUSED: --surfpool-rpc must use plain http:// on loopback (got scheme '{}')",
+            parsed.scheme()
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("REFUSED: --surfpool-rpc must not include URL credentials");
+    }
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("REFUSED: --surfpool-rpc URL is missing host"))?;
+    let trimmed = host_str.trim_start_matches('[').trim_end_matches(']');
+    let is_loopback = if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        ip.is_loopback()
+    } else {
+        host_str.eq_ignore_ascii_case("localhost")
+    };
+    if !is_loopback {
+        bail!(
+            "REFUSED: --surfpool-rpc strictly allows loopback addresses only (127.0.0.1, ::1, localhost), got '{host_str}'"
+        );
+    }
+    Ok(parsed.to_string())
+}
+
+/// Bounded disk staging configuration for validated `post_chunk` transactions.
+#[derive(Debug, Clone)]
+pub struct StageConfig {
+    pub dir: PathBuf,
+    pub max_files: usize,
+    pub max_bytes: u64,
+}
+
+impl StageConfig {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            max_files: DEFAULT_STAGE_MAX_FILES,
+            max_bytes: DEFAULT_STAGE_MAX_BYTES,
+        }
+    }
+}
 
 /// Operating mode for the HTTP-to-QUIC TPU relay.
 #[derive(Debug, Clone)]
@@ -39,6 +102,8 @@ pub enum RelayModeConfig {
         lookahead_slots: u64,
         prefer_forwards: bool,
     },
+    /// Dev-test loopback-only transport forwarding validated txs to local Surfpool RPC.
+    SurfpoolRpc { rpc_url: String },
 }
 
 /// Configuration for `RelayServer`.
@@ -54,6 +119,12 @@ pub struct RelayConfig {
     pub max_inflight_requests: usize,
     /// Enable capturing received raw tx bytes inside local mock leaders (used by tests).
     pub capture_mock_payloads: bool,
+    /// Optional bounded raw-tx staging directory for `iq-gateway` verified ingest.
+    pub stage: Option<StageConfig>,
+    /// Short TTL for recent-signature dedup (0 disables dedup).
+    pub dedup_ttl: Duration,
+    /// Maximum signatures tracked by the recent-signature dedup cache.
+    pub dedup_max_entries: usize,
 }
 
 impl RelayConfig {
@@ -68,6 +139,26 @@ impl RelayConfig {
             max_body_bytes: 4_194_304,
             max_inflight_requests: 16,
             capture_mock_payloads: false,
+            stage: None,
+            dedup_ttl: DEFAULT_DEDUP_TTL,
+            dedup_max_entries: DEFAULT_DEDUP_MAX_ENTRIES,
+        }
+    }
+
+    pub fn surfpool_rpc(bind: SocketAddr, rpc_url: String) -> Self {
+        Self {
+            bind,
+            mode: RelayModeConfig::SurfpoolRpc { rpc_url },
+            endpoints: 1,
+            fanout: 1,
+            concurrency: 64,
+            max_batch: 512,
+            max_body_bytes: 4_194_304,
+            max_inflight_requests: 16,
+            capture_mock_payloads: false,
+            stage: None,
+            dedup_ttl: DEFAULT_DEDUP_TTL,
+            dedup_max_entries: DEFAULT_DEDUP_MAX_ENTRIES,
         }
     }
 }
@@ -85,6 +176,10 @@ enum RelayBackend {
         topology: Arc<ArcSwap<ClusterTopologySnapshot>>,
         prefer_forwards: bool,
     },
+    SurfpoolRpc {
+        rpc_url: String,
+        http: reqwest::Client,
+    },
 }
 
 impl RelayBackend {
@@ -93,15 +188,268 @@ impl RelayBackend {
             Self::LocalMock { .. } => "local-mock",
             Self::MainnetDryRun { .. } => "mainnet-dry-run",
             Self::MainnetLive { .. } => "mainnet",
+            Self::SurfpoolRpc { .. } => "surfpool-rpc",
         }
     }
+}
+
+struct StagedEntry {
+    path: PathBuf,
+    bytes: u64,
+    staged_at: Instant,
+    seq: u64,
+}
+
+struct StageTracker {
+    next_seq: u64,
+    total_bytes: u64,
+    entries: HashMap<(String, u32), StagedEntry>,
+    order: VecDeque<((String, u32), u64)>,
+}
+
+struct ChunkStageStore {
+    dir: PathBuf,
+    max_files: usize,
+    max_bytes: u64,
+    write_seq: AtomicU64,
+    tracker: Mutex<StageTracker>,
+}
+
+impl ChunkStageStore {
+    fn new(cfg: StageConfig) -> Result<Self> {
+        if cfg.max_files == 0 || cfg.max_bytes == 0 {
+            bail!("stage quota max_files and max_bytes must be >= 1");
+        }
+        fs::create_dir_all(&cfg.dir)
+            .with_context(|| format!("create stage directory {}", cfg.dir.display()))?;
+
+        let mut tracker = StageTracker {
+            next_seq: 0,
+            total_bytes: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        };
+        Self::scan_existing(&cfg.dir, &mut tracker);
+
+        Ok(Self {
+            dir: cfg.dir,
+            max_files: cfg.max_files,
+            max_bytes: cfg.max_bytes,
+            write_seq: AtomicU64::new(1),
+            tracker: Mutex::new(tracker),
+        })
+    }
+
+    fn scan_existing(root: &Path, tracker: &mut StageTracker) {
+        let now = Instant::now();
+        let Ok(sessions) = fs::read_dir(root) else {
+            return;
+        };
+        for session_entry in sessions.flatten() {
+            let session_path = session_entry.path();
+            if !session_path.is_dir() {
+                continue;
+            }
+            let Some(session_name) = session_entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !is_safe_bs58(&session_name) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&session_path) else {
+                continue;
+            };
+            for file_entry in files.flatten() {
+                let path = file_entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = file_entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(idx_str) = fname.strip_suffix(".tx") else {
+                    continue;
+                };
+                let Ok(index) = idx_str.parse::<u32>() else {
+                    continue;
+                };
+                let bytes = file_entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let seq = tracker.next_seq;
+                tracker.next_seq = tracker.next_seq.wrapping_add(1);
+                tracker.total_bytes = tracker.total_bytes.saturating_add(bytes);
+                let key = (session_name.clone(), index);
+                tracker.entries.insert(
+                    key.clone(),
+                    StagedEntry {
+                        path,
+                        bytes,
+                        staged_at: now,
+                        seq,
+                    },
+                );
+                tracker.order.push_back((key, seq));
+            }
+        }
+    }
+
+    fn tracked_counts(&self) -> (usize, u64) {
+        let g = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        (g.entries.len(), g.total_bytes)
+    }
+
+    /// Atomically stage one verified `post_chunk` raw signed transaction under
+    /// `<dir>/<session_pda>/<index>.tx`. Returns `Ok(true)` if written, `Ok(false)` if
+    /// skipped due to bounded disk quota or invalid index.
+    fn stage_tx(&self, meta: &PostChunkMeta, raw: &[u8]) -> Result<bool> {
+        if meta.index >= MAX_STAGED_CHUNK_INDEX || !is_safe_bs58(&meta.session_pda_bs58) {
+            return Ok(false);
+        }
+        if raw.is_empty() || raw.len() > MAX_TX_V1_SIZE {
+            return Ok(false);
+        }
+
+        let new_bytes = raw.len() as u64;
+        let key = (meta.session_pda_bs58.clone(), meta.index);
+        let session_dir = self.dir.join(&meta.session_pda_bs58);
+        let final_path = session_dir.join(format!("{}.tx", meta.index));
+        let now = Instant::now();
+
+        // Reserve quota before touching disk so concurrent writers can never exceed bounds.
+        let (prev_entry, new_seq) = {
+            let mut g = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let (need_files, need_bytes) = match g.entries.get(&key) {
+                Some(old) => (0usize, new_bytes.saturating_sub(old.bytes)),
+                None => (1usize, new_bytes),
+            };
+            if g.entries.len().saturating_add(need_files) > self.max_files
+                || g.total_bytes.saturating_add(need_bytes) > self.max_bytes
+            {
+                Self::reclaim_deleted_or_stale(&mut g, now);
+                let (need_files_after, need_bytes_after) = match g.entries.get(&key) {
+                    Some(old) => (0usize, new_bytes.saturating_sub(old.bytes)),
+                    None => (1usize, new_bytes),
+                };
+                if g.entries.len().saturating_add(need_files_after) > self.max_files
+                    || g.total_bytes.saturating_add(need_bytes_after) > self.max_bytes
+                {
+                    return Ok(false);
+                }
+            }
+
+            let seq = g.next_seq;
+            g.next_seq = g.next_seq.wrapping_add(1);
+            let prev = g.entries.insert(
+                key.clone(),
+                StagedEntry {
+                    path: final_path.clone(),
+                    bytes: new_bytes,
+                    staged_at: now,
+                    seq,
+                },
+            );
+            if let Some(ref old) = prev {
+                g.total_bytes = g.total_bytes.saturating_sub(old.bytes);
+            }
+            g.total_bytes = g.total_bytes.saturating_add(new_bytes);
+            g.order.push_back((key.clone(), seq));
+            if g.order.len() > self.max_files.saturating_mul(2) {
+                let tracker = &mut *g;
+                let entries = &tracker.entries;
+                tracker
+                    .order
+                    .retain(|(k, s)| entries.get(k).is_some_and(|e| e.seq == *s));
+            }
+            (prev, seq)
+        };
+
+        let write_result = (|| -> Result<()> {
+            fs::create_dir_all(&session_dir)?;
+            let tmp_id = self.write_seq.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = session_dir.join(format!(
+                ".{}.{}.{}.tmp",
+                meta.index,
+                std::process::id(),
+                tmp_id
+            ));
+            fs::write(&tmp_path, raw)?;
+            if let Err(e) = fs::rename(&tmp_path, &final_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let mut g = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if g.entries.get(&key).is_some_and(|cur| cur.seq == new_seq) {
+                g.total_bytes = g.total_bytes.saturating_sub(new_bytes);
+                if let Some(old) = prev_entry {
+                    g.total_bytes = g.total_bytes.saturating_add(old.bytes);
+                    g.entries.insert(key, old);
+                } else {
+                    g.entries.remove(&key);
+                }
+            }
+            return Err(e);
+        }
+
+        Ok(true)
+    }
+
+    fn reclaim_deleted_or_stale(tracker: &mut StageTracker, now: Instant) {
+        // First reclaim entries already cleaned up on disk by iq-gateway.
+        let mut gone_keys = Vec::new();
+        for (k, entry) in &tracker.entries {
+            if !entry.path.exists() {
+                gone_keys.push(k.clone());
+            }
+        }
+        for k in gone_keys {
+            if let Some(removed) = tracker.entries.remove(&k) {
+                tracker.total_bytes = tracker.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+
+        // Next evict stale entries older than STAGE_STALE_TTL.
+        while let Some((front_key, front_seq)) = tracker.order.front().cloned() {
+            match tracker.entries.get(&front_key) {
+                Some(entry) if entry.seq != front_seq => {
+                    tracker.order.pop_front();
+                }
+                Some(entry) if now.saturating_duration_since(entry.staged_at) >= STAGE_STALE_TTL => {
+                    tracker.order.pop_front();
+                    if let Some(removed) = tracker.entries.remove(&front_key) {
+                        tracker.total_bytes = tracker.total_bytes.saturating_sub(removed.bytes);
+                        let _ = fs::remove_file(&removed.path);
+                    }
+                }
+                Some(_) => break,
+                None => {
+                    tracker.order.pop_front();
+                }
+            }
+        }
+    }
+}
+
+fn is_safe_bs58(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| {
+            matches!(
+                b,
+                b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z'
+            )
+        })
 }
 
 struct RelayState {
     bound_addr: SocketAddr,
     backend: RelayBackend,
-    pool: Arc<JetQuicPool>,
+    pool: Option<Arc<JetQuicPool>>,
     filter: TxAllowlistFilter,
+    dedup: RecentSigDedup,
+    stage_store: Option<Arc<ChunkStageStore>>,
     fanout: usize,
     max_batch: usize,
     max_body_bytes: usize,
@@ -110,14 +458,23 @@ struct RelayState {
     total_batches: AtomicU64,
     total_txs_blasted: AtomicU64,
     total_txs_rejected: AtomicU64,
+    total_txs_deduped: AtomicU64,
+    total_txs_staged: AtomicU64,
+    total_stage_quota_drops: AtomicU64,
     last_dispatch_tps_bits: AtomicU64,
     last_dgrams_per_syscall_bits: AtomicU64,
 }
 
 impl RelayState {
     fn leaders_warmed(&self) -> usize {
+        let Some(pool) = &self.pool else {
+            return match &self.backend {
+                RelayBackend::SurfpoolRpc { .. } => 1,
+                _ => 0,
+            };
+        };
         match &self.backend {
-            RelayBackend::LocalMock { addrs, .. } => self.pool.count_warm_peers(addrs),
+            RelayBackend::LocalMock { addrs, .. } => pool.count_warm_peers(addrs),
             RelayBackend::MainnetDryRun {
                 topology,
                 prefer_forwards,
@@ -128,8 +485,9 @@ impl RelayState {
             } => {
                 let snap = topology.load();
                 let peers = snap.target_addrs(self.fanout.max(1) + 4, *prefer_forwards);
-                self.pool.count_warm_peers(&peers)
+                pool.count_warm_peers(&peers)
             }
+            RelayBackend::SurfpoolRpc { .. } => 1,
         }
     }
 
@@ -138,11 +496,18 @@ impl RelayState {
             RelayBackend::LocalMock { validators, .. } => {
                 validators.iter().map(|v| v.stats().valid_txs).sum()
             }
-            RelayBackend::MainnetDryRun { .. } | RelayBackend::MainnetLive { .. } => 0,
+            RelayBackend::MainnetDryRun { .. }
+            | RelayBackend::MainnetLive { .. }
+            | RelayBackend::SurfpoolRpc { .. } => 0,
         }
     }
 
     fn health_response(&self) -> HealthResponse {
+        let (staged_files, staged_bytes) = self
+            .stage_store
+            .as_ref()
+            .map(|s| s.tracked_counts())
+            .unwrap_or((0, 0));
         HealthResponse {
             ok: true,
             mode: self.backend.mode_name(),
@@ -152,6 +517,12 @@ impl RelayState {
             total_batches: self.total_batches.load(Ordering::Relaxed),
             total_txs_blasted: self.total_txs_blasted.load(Ordering::Relaxed),
             total_txs_rejected: self.total_txs_rejected.load(Ordering::Relaxed),
+            total_txs_deduped: self.total_txs_deduped.load(Ordering::Relaxed),
+            total_txs_staged: self.total_txs_staged.load(Ordering::Relaxed),
+            total_stage_quota_drops: self.total_stage_quota_drops.load(Ordering::Relaxed),
+            stage_enabled: self.stage_store.is_some(),
+            staged_files,
+            staged_bytes,
             total_mock_received: self.total_mock_received(),
             last_dispatch_tps: f64::from_bits(self.last_dispatch_tps_bits.load(Ordering::Relaxed)),
             last_datagrams_per_syscall: f64::from_bits(
@@ -171,6 +542,12 @@ struct HealthResponse {
     total_batches: u64,
     total_txs_blasted: u64,
     total_txs_rejected: u64,
+    total_txs_deduped: u64,
+    total_txs_staged: u64,
+    total_stage_quota_drops: u64,
+    stage_enabled: bool,
+    staged_files: usize,
+    staged_bytes: u64,
     total_mock_received: u64,
     last_dispatch_tps: f64,
     last_datagrams_per_syscall: f64,
@@ -181,6 +558,8 @@ struct BlastSuccessResponse {
     ok: bool,
     mode: &'static str,
     txs_blasted: usize,
+    txs_deduped: usize,
+    txs_staged: usize,
     streams_ok: u64,
     streams_err: u64,
     elapsed_ms: f64,
@@ -228,6 +607,11 @@ impl RelayServer {
         let concurrency = cfg.concurrency.max(1);
         let max_inflight = cfg.max_inflight_requests.max(1);
 
+        let stage_store = match cfg.stage {
+            Some(sc) => Some(Arc::new(ChunkStageStore::new(sc)?)),
+            None => None,
+        };
+
         let (pool, backend, control_plane_handle, shutdown_tx, shutdown_rx) = match cfg.mode {
             RelayModeConfig::LocalMock { validators: count } => {
                 if count == 0 {
@@ -254,7 +638,7 @@ impl RelayServer {
                 }
                 let (tx, rx) = watch::channel(false);
                 (
-                    pool,
+                    Some(pool),
                     RelayBackend::LocalMock { validators, addrs },
                     None,
                     tx,
@@ -309,7 +693,26 @@ impl RelayServer {
                         prefer_forwards,
                     }
                 };
-                (pool, backend, Some(bg), tx, rx)
+                (Some(pool), backend, Some(bg), tx, rx)
+            }
+            RelayModeConfig::SurfpoolRpc { rpc_url } => {
+                let validated_url = validate_loopback_surfpool_url(&rpc_url)?;
+                let http = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .pool_max_idle_per_host(concurrency.min(128))
+                    .build()
+                    .context("build Surfpool RPC HTTP client")?;
+                let (tx, rx) = watch::channel(false);
+                (
+                    None,
+                    RelayBackend::SurfpoolRpc {
+                        rpc_url: validated_url,
+                        http,
+                    },
+                    None,
+                    tx,
+                    rx,
+                )
             }
         };
 
@@ -323,6 +726,8 @@ impl RelayServer {
             backend,
             pool,
             filter: TxAllowlistFilter::default_iqlabs(),
+            dedup: RecentSigDedup::new(cfg.dedup_max_entries, cfg.dedup_ttl),
+            stage_store,
             fanout,
             max_batch: cfg.max_batch,
             max_body_bytes: cfg.max_body_bytes,
@@ -331,6 +736,9 @@ impl RelayServer {
             total_batches: AtomicU64::new(0),
             total_txs_blasted: AtomicU64::new(0),
             total_txs_rejected: AtomicU64::new(0),
+            total_txs_deduped: AtomicU64::new(0),
+            total_txs_staged: AtomicU64::new(0),
+            total_stage_quota_drops: AtomicU64::new(0),
             last_dispatch_tps_bits: AtomicU64::new(0.0_f64.to_bits()),
             last_dgrams_per_syscall_bits: AtomicU64::new(0.0_f64.to_bits()),
         });
@@ -389,12 +797,20 @@ impl RelayServer {
     }
 
     pub fn udp_stats(&self) -> UdpStatsSnapshot {
-        self.state.pool.udp_stats_snapshot()
+        self.state
+            .pool
+            .as_ref()
+            .map(|p| p.udp_stats_snapshot())
+            .unwrap_or_default()
     }
 
     /// Return `(streams_sent, streams_failed, conn_misses)` across the QUIC pool.
     pub fn stream_counters(&self) -> (u64, u64, u64) {
-        self.state.pool.stream_counters()
+        self.state
+            .pool
+            .as_ref()
+            .map(|p| p.stream_counters())
+            .unwrap_or((0, 0, 0))
     }
 
     /// Return `(total_streams_received, total_bytes_received)` across all local mock leaders.
@@ -405,14 +821,18 @@ impl RelayServer {
                 let bytes = validators.iter().map(|v| v.stats().bytes_received).sum();
                 (streams, bytes)
             }
-            RelayBackend::MainnetDryRun { .. } | RelayBackend::MainnetLive { .. } => (0, 0),
+            RelayBackend::MainnetDryRun { .. }
+            | RelayBackend::MainnetLive { .. }
+            | RelayBackend::SurfpoolRpc { .. } => (0, 0),
         }
     }
 
     pub fn mock_leader_addrs(&self) -> Vec<SocketAddr> {
         match &self.state.backend {
             RelayBackend::LocalMock { addrs, .. } => addrs.clone(),
-            RelayBackend::MainnetDryRun { .. } | RelayBackend::MainnetLive { .. } => Vec::new(),
+            RelayBackend::MainnetDryRun { .. }
+            | RelayBackend::MainnetLive { .. }
+            | RelayBackend::SurfpoolRpc { .. } => Vec::new(),
         }
     }
 
@@ -422,7 +842,9 @@ impl RelayServer {
             RelayBackend::LocalMock { validators, .. } => {
                 validators.iter().map(|v| v.captured_payloads()).collect()
             }
-            RelayBackend::MainnetDryRun { .. } | RelayBackend::MainnetLive { .. } => Vec::new(),
+            RelayBackend::MainnetDryRun { .. }
+            | RelayBackend::MainnetLive { .. }
+            | RelayBackend::SurfpoolRpc { .. } => Vec::new(),
         }
     }
 
@@ -433,7 +855,9 @@ impl RelayServer {
         if let Some(bg) = self.control_plane_handle {
             let _ = bg.await;
         }
-        self.state.pool.close_all();
+        if let Some(pool) = &self.state.pool {
+            pool.close_all();
+        }
         if let RelayBackend::LocalMock { validators, .. } = &self.state.backend {
             for v in validators {
                 v.shutdown();
@@ -859,33 +1283,157 @@ async fn handle_tpu_blast(
         }
     };
 
-    // Validate EVERY tx in the batch through filter.rs BEFORE sending ANY datagram.
-    if let Err((rejected_index, rejection)) = state.filter.validate_batch(&txs) {
-        state
-            .total_txs_rejected
-            .fetch_add(txs.len() as u64, Ordering::Relaxed);
-        let status = rejection.reason.http_status_code();
-        let reason_str = serde_json::to_value(rejection.reason)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| format!("{:?}", rejection.reason));
+    // Validate EVERY tx in the batch through filter.rs (structure + allowlist + Ed25519)
+    // BEFORE sending ANY datagram or staging ANY file.
+    let validated = match state.filter.validate_batch(&txs) {
+        Ok(v) => v,
+        Err((rejected_index, rejection)) => {
+            state
+                .total_txs_rejected
+                .fetch_add(txs.len() as u64, Ordering::Relaxed);
+            let status = rejection.reason.http_status_code();
+            let reason_str = serde_json::to_value(rejection.reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{:?}", rejection.reason));
+            return (
+                status,
+                serialize_error(
+                    format!("transaction {rejected_index} rejected: {}", rejection.message),
+                    Some(rejected_index),
+                    reason_str,
+                    rejection.program_id,
+                ),
+            );
+        }
+    };
+
+    if matches!(state.backend, RelayBackend::MainnetDryRun { .. }) {
+        // Strictly gated: zero mainnet QUIC streams, datagrams, or staged files without --confirm-mainnet-send.
+        state.total_batches.fetch_add(1, Ordering::Relaxed);
+        let resp = BlastSuccessResponse {
+            ok: true,
+            mode: state.backend.mode_name(),
+            txs_blasted: 0,
+            txs_deduped: 0,
+            txs_staged: 0,
+            streams_ok: 0,
+            streams_err: 0,
+            elapsed_ms: 0.0,
+            dispatch_tps: 0.0,
+            stream_tps: 0.0,
+            datagrams_sent: 0,
+            sendmsg_x_calls: 0,
+            datagrams_per_syscall: 0.0,
+            mock_leaders_received: 0,
+        };
         return (
-            status,
-            serialize_error(
-                format!("transaction {rejected_index} rejected: {}", rejection.message),
-                Some(rejected_index),
-                reason_str,
-                rejection.program_id,
-            ),
+            200,
+            serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
         );
     }
 
+    // Recent-signature dedup: skip immediate duplicate spam cleanly without breaking
+    // legitimate retries once TTL expires.
+    let mut to_dispatch: Vec<(Bytes, ValidatedTx)> = Vec::with_capacity(txs.len());
+    let mut txs_deduped = 0usize;
+    for (tx, meta) in txs.into_iter().zip(validated) {
+        if state.dedup.check_and_insert(meta.tx_sig) {
+            txs_deduped += 1;
+        } else {
+            to_dispatch.push((tx, meta));
+        }
+    }
+    if txs_deduped > 0 {
+        state
+            .total_txs_deduped
+            .fetch_add(txs_deduped as u64, Ordering::Relaxed);
+    }
+
+    if to_dispatch.is_empty() {
+        state.total_batches.fetch_add(1, Ordering::Relaxed);
+        let resp = BlastSuccessResponse {
+            ok: true,
+            mode: state.backend.mode_name(),
+            txs_blasted: 0,
+            txs_deduped,
+            txs_staged: 0,
+            streams_ok: 0,
+            streams_err: 0,
+            elapsed_ms: 0.0,
+            dispatch_tps: 0.0,
+            stream_tps: 0.0,
+            datagrams_sent: 0,
+            sendmsg_x_calls: 0,
+            datagrams_per_syscall: 0.0,
+            mock_leaders_received: 0,
+        };
+        return (
+            200,
+            serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
+        );
+    }
+
+    // Optional bounded atomic raw-tx staging for verified post_chunk transactions.
+    let txs_staged = if let Some(store) = state.stage_store.clone() {
+        let stage_items: Vec<(PostChunkMeta, Bytes)> = to_dispatch
+            .iter()
+            .filter_map(|(raw, meta)| {
+                meta.post_chunk_meta
+                    .as_ref()
+                    .map(|pc| (pc.clone(), raw.clone()))
+            })
+            .collect();
+        if stage_items.is_empty() {
+            0usize
+        } else {
+            let state_ref = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut staged = 0usize;
+                let mut quota_drops = 0u64;
+                for (pc, raw) in &stage_items {
+                    match store.stage_tx(pc, raw) {
+                        Ok(true) => staged += 1,
+                        Ok(false) => quota_drops += 1,
+                        Err(e) => {
+                            tracing::warn!(
+                                "failed staging chunk {}/{}: {e}",
+                                pc.session_pda_bs58,
+                                pc.index
+                            );
+                        }
+                    }
+                }
+                if staged > 0 {
+                    state_ref
+                        .total_txs_staged
+                        .fetch_add(staged as u64, Ordering::Relaxed);
+                }
+                if quota_drops > 0 {
+                    state_ref
+                        .total_stage_quota_drops
+                        .fetch_add(quota_drops, Ordering::Relaxed);
+                }
+                staged
+            })
+            .await
+            .unwrap_or(0)
+        }
+    } else {
+        0usize
+    };
+
+    let txs: Vec<Bytes> = to_dispatch.into_iter().map(|(raw, _)| raw).collect();
     let txs_count = txs.len();
 
     match &state.backend {
         RelayBackend::LocalMock { validators, addrs } => {
+            let pool = state
+                .pool
+                .as_ref()
+                .expect("LocalMock always initializes QUIC pool");
             let effective_fanout = state.fanout.clamp(1, addrs.len());
-            let udp_before = state.pool.udp_stats_snapshot();
+            let udp_before = pool.udp_stats_snapshot();
             let before_streams: Vec<u64> = validators
                 .iter()
                 .map(|v| v.stats().streams_received)
@@ -893,11 +1441,8 @@ async fn handle_tpu_blast(
             let before_valid: Vec<u64> = validators.iter().map(|v| v.stats().valid_txs).collect();
 
             // Re-prewarm any local mock leader whose connection closed after long idle.
-            if state.pool.count_warm_peers(addrs) < addrs.len() {
-                let _ = state
-                    .pool
-                    .prewarm_peers(addrs, state.pool.num_endpoints())
-                    .await;
+            if pool.count_warm_peers(addrs) < addrs.len() {
+                let _ = pool.prewarm_peers(addrs, pool.num_endpoints()).await;
             }
 
             let t0 = Instant::now();
@@ -910,10 +1455,10 @@ async fn handle_tpu_blast(
                         Ok(p) => p,
                         Err(_) => continue,
                     };
-                    let pool = state.pool.clone();
+                    let pool_clone = pool.clone();
                     let payload = tx.clone();
                     handles.push(tokio::spawn(async move {
-                        let ok = pool.send_tx_to_peer(peer, payload).await.is_ok();
+                        let ok = pool_clone.send_tx_to_peer(peer, payload).await.is_ok();
                         drop(permit);
                         (v_idx, ok)
                     }));
@@ -952,7 +1497,7 @@ async fn handle_tpu_blast(
             let dispatch_tps = txs_count as f64 / secs;
             let stream_tps = streams_ok as f64 / secs;
 
-            let udp_after = state.pool.udp_stats_snapshot();
+            let udp_after = pool.udp_stats_snapshot();
             let datagrams_sent = udp_after
                 .datagrams_sent
                 .saturating_sub(udp_before.datagrams_sent);
@@ -986,6 +1531,8 @@ async fn handle_tpu_blast(
                 ok: true,
                 mode: state.backend.mode_name(),
                 txs_blasted: txs_count,
+                txs_deduped,
+                txs_staged,
                 streams_ok,
                 streams_err,
                 elapsed_ms,
@@ -1001,32 +1548,15 @@ async fn handle_tpu_blast(
                 serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
             )
         }
-        RelayBackend::MainnetDryRun { .. } => {
-            // Strictly gated: zero mainnet QUIC streams or datagrams sent without --confirm-mainnet-send.
-            state.total_batches.fetch_add(1, Ordering::Relaxed);
-            let resp = BlastSuccessResponse {
-                ok: true,
-                mode: state.backend.mode_name(),
-                txs_blasted: 0,
-                streams_ok: 0,
-                streams_err: 0,
-                elapsed_ms: 0.0,
-                dispatch_tps: 0.0,
-                stream_tps: 0.0,
-                datagrams_sent: 0,
-                sendmsg_x_calls: 0,
-                datagrams_per_syscall: 0.0,
-                mock_leaders_received: 0,
-            };
-            (
-                200,
-                serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
-            )
-        }
+        RelayBackend::MainnetDryRun { .. } => unreachable!("handled above"),
         RelayBackend::MainnetLive {
             topology,
             prefer_forwards,
         } => {
+            let pool = state
+                .pool
+                .as_ref()
+                .expect("MainnetLive always initializes QUIC pool");
             let snap = topology.load();
             let targets = snap.target_addrs(state.fanout.max(1), *prefer_forwards);
             if targets.is_empty() {
@@ -1041,7 +1571,7 @@ async fn handle_tpu_blast(
                 );
             }
 
-            let udp_before = state.pool.udp_stats_snapshot();
+            let udp_before = pool.udp_stats_snapshot();
             let t0 = Instant::now();
             let mut handles = Vec::with_capacity(txs_count * targets.len());
 
@@ -1051,10 +1581,10 @@ async fn handle_tpu_blast(
                         Ok(p) => p,
                         Err(_) => continue,
                     };
-                    let pool = state.pool.clone();
+                    let pool_clone = pool.clone();
                     let payload = tx.clone();
                     handles.push(tokio::spawn(async move {
-                        let ok = pool.send_tx_to_peer(peer, payload).await.is_ok();
+                        let ok = pool_clone.send_tx_to_peer(peer, payload).await.is_ok();
                         drop(permit);
                         ok
                     }));
@@ -1076,7 +1606,7 @@ async fn handle_tpu_blast(
             let dispatch_tps = txs_count as f64 / secs;
             let stream_tps = streams_ok as f64 / secs;
 
-            let udp_after = state.pool.udp_stats_snapshot();
+            let udp_after = pool.udp_stats_snapshot();
             let datagrams_sent = udp_after
                 .datagrams_sent
                 .saturating_sub(udp_before.datagrams_sent);
@@ -1104,6 +1634,8 @@ async fn handle_tpu_blast(
                 ok: true,
                 mode: state.backend.mode_name(),
                 txs_blasted: txs_count,
+                txs_deduped,
+                txs_staged,
                 streams_ok,
                 streams_err,
                 elapsed_ms,
@@ -1112,6 +1644,115 @@ async fn handle_tpu_blast(
                 datagrams_sent,
                 sendmsg_x_calls,
                 datagrams_per_syscall,
+                mock_leaders_received: 0,
+            };
+            (
+                200,
+                serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
+            )
+        }
+        RelayBackend::SurfpoolRpc { rpc_url, http } => {
+            let t0 = Instant::now();
+            let mut handles = Vec::with_capacity(txs_count);
+
+            for (idx, tx) in txs.into_iter().enumerate() {
+                let permit = match state.stream_sem.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                };
+                let client = http.clone();
+                let url = rpc_url.clone();
+                handles.push(tokio::spawn(async move {
+                    let b64 = BASE64_STANDARD.encode(&tx);
+                    let body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": idx + 1,
+                        "method": "sendTransaction",
+                        "params": [
+                            b64,
+                            {
+                                "encoding": "base64",
+                                "skipPreflight": true,
+                                "maxRetries": 0
+                            }
+                        ]
+                    });
+                    let ok = match client.post(&url).json(&body).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            match resp.json::<serde_json::Value>().await {
+                                Ok(v) => {
+                                    let success =
+                                        v.get("result").is_some() && v.get("error").is_none();
+                                    if !success {
+                                        tracing::warn!(
+                                            "surfpool sendTransaction error: {}",
+                                            v.get("error")
+                                                .map(ToString::to_string)
+                                                .unwrap_or_else(|| "missing result".to_string())
+                                        );
+                                    }
+                                    success
+                                }
+                                Err(e) => {
+                                    tracing::warn!("surfpool sendTransaction decode error: {e}");
+                                    false
+                                }
+                            }
+                        }
+                        Ok(resp) => {
+                            tracing::warn!(
+                                "surfpool sendTransaction HTTP status {}",
+                                resp.status()
+                            );
+                            false
+                        }
+                        Err(e) => {
+                            tracing::warn!("surfpool sendTransaction request error: {e}");
+                            false
+                        }
+                    };
+                    drop(permit);
+                    ok
+                }));
+            }
+
+            let mut streams_ok = 0u64;
+            let mut streams_err = 0u64;
+            for h in handles {
+                match h.await {
+                    Ok(true) => streams_ok += 1,
+                    _ => streams_err += 1,
+                }
+            }
+
+            let elapsed = t0.elapsed();
+            let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+            let secs = elapsed.as_secs_f64().max(1e-9);
+            let dispatch_tps = txs_count as f64 / secs;
+            let stream_tps = streams_ok as f64 / secs;
+
+            state.total_batches.fetch_add(1, Ordering::Relaxed);
+            state
+                .total_txs_blasted
+                .fetch_add(txs_count as u64, Ordering::Relaxed);
+            state
+                .last_dispatch_tps_bits
+                .store(dispatch_tps.to_bits(), Ordering::Relaxed);
+
+            let resp = BlastSuccessResponse {
+                ok: true,
+                mode: state.backend.mode_name(),
+                txs_blasted: txs_count,
+                txs_deduped,
+                txs_staged,
+                streams_ok,
+                streams_err,
+                elapsed_ms,
+                dispatch_tps,
+                stream_tps,
+                datagrams_sent: 0,
+                sendmsg_x_calls: 0,
+                datagrams_per_syscall: 0.0,
                 mock_leaders_received: 0,
             };
             (

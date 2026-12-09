@@ -10,9 +10,13 @@ use clap::{Parser, Subcommand};
 use tokio::sync::{Semaphore, watch};
 
 use sol_quic_jet::bench::{BenchConfig, print_bench_report, run_local_benchmark};
+use sol_quic_jet::filter::{DEFAULT_DEDUP_MAX_ENTRIES, DEFAULT_DEDUP_TTL};
 use sol_quic_jet::identity::load_solana_keypair;
 use sol_quic_jet::quic::{JetQuicPool, QuicPoolConfig};
-use sol_quic_jet::relay::{RelayConfig, RelayModeConfig, RelayServer};
+use sol_quic_jet::relay::{
+    DEFAULT_STAGE_MAX_BYTES, DEFAULT_STAGE_MAX_FILES, RelayConfig, RelayModeConfig, RelayServer,
+    StageConfig, validate_loopback_surfpool_url,
+};
 use sol_quic_jet::rpc_control::{
     ControlPlaneConfig, MAINNET_RPC_URL, RpcControlClient, spawn_background_control_plane,
 };
@@ -164,6 +168,24 @@ enum Command {
         /// Prefer tpuForwardsQuic over tpuQuic in mainnet mode.
         #[arg(long, default_value_t = false)]
         prefer_forwards: bool,
+        /// Optional local directory for bounded atomic staging of validated post_chunk raw txs.
+        #[arg(long)]
+        stage_dir: Option<PathBuf>,
+        /// Maximum staged .tx files retained under --stage-dir.
+        #[arg(long, default_value_t = DEFAULT_STAGE_MAX_FILES)]
+        stage_max_files: usize,
+        /// Maximum total bytes retained under --stage-dir.
+        #[arg(long, default_value_t = DEFAULT_STAGE_MAX_BYTES)]
+        stage_max_bytes: u64,
+        /// Short recent-signature dedup TTL in milliseconds (0 disables dedup).
+        #[arg(long, default_value_t = DEFAULT_DEDUP_TTL.as_millis() as u64)]
+        dedup_ttl_ms: u64,
+        /// Maximum entries tracked in the bounded recent-signature dedup cache.
+        #[arg(long, default_value_t = DEFAULT_DEDUP_MAX_ENTRIES)]
+        dedup_max_entries: usize,
+        /// Dev-test loopback-only Surfpool JSON-RPC transport (strictly refuses non-loopback URLs).
+        #[arg(long)]
+        surfpool_rpc: Option<String>,
     },
 }
 
@@ -282,19 +304,40 @@ async fn main() -> Result<()> {
             max_inflight_requests,
             lookahead_slots,
             prefer_forwards,
+            stage_dir,
+            stage_max_files,
+            stage_max_bytes,
+            dedup_ttl_ms,
+            dedup_max_entries,
+            surfpool_rpc,
         } => {
             if local_mock.is_some() && confirm_mainnet_send {
                 bail!("--local-mock and --confirm-mainnet-send are mutually exclusive");
             }
-            let mode = match local_mock {
-                Some(validators) => RelayModeConfig::LocalMock { validators },
-                None => RelayModeConfig::Mainnet {
+            if surfpool_rpc.is_some() && local_mock.is_some() {
+                bail!("--surfpool-rpc and --local-mock are mutually exclusive");
+            }
+            if surfpool_rpc.is_some() && confirm_mainnet_send {
+                bail!("--surfpool-rpc and --confirm-mainnet-send are mutually exclusive");
+            }
+            let mode = if let Some(sp_url) = surfpool_rpc {
+                let validated = validate_loopback_surfpool_url(&sp_url)?;
+                RelayModeConfig::SurfpoolRpc { rpc_url: validated }
+            } else if let Some(validators) = local_mock {
+                RelayModeConfig::LocalMock { validators }
+            } else {
+                RelayModeConfig::Mainnet {
                     rpc_url,
                     confirm_mainnet_send,
                     lookahead_slots,
                     prefer_forwards,
-                },
+                }
             };
+            let stage = stage_dir.map(|dir| StageConfig {
+                dir,
+                max_files: stage_max_files,
+                max_bytes: stage_max_bytes,
+            });
             run_relay(RelayConfig {
                 bind,
                 mode,
@@ -305,6 +348,9 @@ async fn main() -> Result<()> {
                 max_body_bytes,
                 max_inflight_requests,
                 capture_mock_payloads: false,
+                stage,
+                dedup_ttl: Duration::from_millis(dedup_ttl_ms),
+                dedup_max_entries,
             })
             .await
         }
@@ -594,6 +640,11 @@ async fn run_relay(cfg: RelayConfig) -> Result<()> {
     let concurrency = cfg.concurrency;
     let max_batch = cfg.max_batch;
     let max_body_bytes = cfg.max_body_bytes;
+    let stage_summary = cfg
+        .stage
+        .as_ref()
+        .map(|s| format!("{} (max_files={}, max_bytes={})", s.dir.display(), s.max_files, s.max_bytes));
+    let dedup_ms = cfg.dedup_ttl.as_millis();
     let server = RelayServer::start(cfg).await?;
 
     println!("=== sol-quic-jet Stateless IQLabs-Only QUIC TPU Relay ===");
@@ -608,9 +659,12 @@ async fn run_relay(cfg: RelayConfig) -> Result<()> {
         concurrency
     );
     println!(
-        "Limits             : max_batch={}, max_body_bytes={}",
-        max_batch, max_body_bytes
+        "Limits             : max_batch={}, max_body_bytes={}, dedup_ttl_ms={}",
+        max_batch, max_body_bytes, dedup_ms
     );
+    if let Some(st) = stage_summary {
+        println!("Stage dir          : {st}");
+    }
     let mock_addrs = server.mock_leader_addrs();
     if !mock_addrs.is_empty() {
         let joined: Vec<String> = mock_addrs.iter().map(ToString::to_string).collect();
