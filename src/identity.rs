@@ -113,16 +113,6 @@ impl QuicIdentity {
         }
     }
 
-    /// Load an Ed25519 keypair from a standard Solana CLI JSON file (64-byte array).
-    pub fn from_solana_keypair_file(path: &Path) -> Result<Self> {
-        let signing_key = load_solana_keypair(path)?;
-        Ok(Self::from_signing_key(signing_key))
-    }
-
-    pub fn signing_key(&self) -> &SigningKey {
-        &self.signing_key
-    }
-
     pub fn pubkey_bytes(&self) -> [u8; 32] {
         self.signing_key.verifying_key().to_bytes()
     }

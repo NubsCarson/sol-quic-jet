@@ -26,7 +26,7 @@ use crate::quic::{JetQuicPool, MockTpuValidator, QuicPoolConfig};
 use crate::rpc_control::{
     ClusterTopologySnapshot, ControlPlaneConfig, RpcControlClient, spawn_background_control_plane,
 };
-use crate::txv1::MAX_TX_V1_SIZE;
+use crate::txv1::{BundleDecodeError, MAX_TX_V1_SIZE, decode_length_prefixed_bundle};
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -317,21 +317,17 @@ impl ChunkStageStore {
         // Reserve quota before touching disk so concurrent writers can never exceed bounds.
         let (prev_entry, new_seq) = {
             let mut g = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            let (need_files, need_bytes) = match g.entries.get(&key) {
-                Some(old) => (0usize, new_bytes.saturating_sub(old.bytes)),
-                None => (1usize, new_bytes),
-            };
-            if g.entries.len().saturating_add(need_files) > self.max_files
-                || g.total_bytes.saturating_add(need_bytes) > self.max_bytes
-            {
-                Self::reclaim_deleted_or_stale(&mut g, now);
-                let (need_files_after, need_bytes_after) = match g.entries.get(&key) {
+            let exceeds_quota = |tracker: &StageTracker| {
+                let (need_files, need_bytes) = match tracker.entries.get(&key) {
                     Some(old) => (0usize, new_bytes.saturating_sub(old.bytes)),
                     None => (1usize, new_bytes),
                 };
-                if g.entries.len().saturating_add(need_files_after) > self.max_files
-                    || g.total_bytes.saturating_add(need_bytes_after) > self.max_bytes
-                {
+                tracker.entries.len().saturating_add(need_files) > self.max_files
+                    || tracker.total_bytes.saturating_add(need_bytes) > self.max_bytes
+            };
+            if exceeds_quota(&g) {
+                Self::reclaim_deleted_or_stale(&mut g, now);
+                if exceeds_quota(&g) {
                     return Ok(false);
                 }
             }
@@ -502,6 +498,64 @@ impl RelayState {
         }
     }
 
+    fn record_and_format_blast(&self, summary: BlastSummary) -> (u16, Vec<u8>) {
+        self.total_batches.fetch_add(1, Ordering::Relaxed);
+        if summary.txs_blasted > 0 {
+            self.total_txs_blasted
+                .fetch_add(summary.txs_blasted as u64, Ordering::Relaxed);
+        }
+
+        let (elapsed_ms, dispatch_tps, stream_tps) = match summary.elapsed {
+            Some(dur) => {
+                let secs = dur.as_secs_f64().max(1e-9);
+                let dtps = summary.txs_blasted as f64 / secs;
+                self.last_dispatch_tps_bits
+                    .store(dtps.to_bits(), Ordering::Relaxed);
+                (
+                    dur.as_secs_f64() * 1000.0,
+                    dtps,
+                    summary.streams_ok as f64 / secs,
+                )
+            }
+            None => (0.0, 0.0, 0.0),
+        };
+
+        let (datagrams_sent, sendmsg_x_calls, datagrams_per_syscall) = match summary.udp_delta {
+            Some((dgrams, calls)) => {
+                let ratio = if calls == 0 {
+                    0.0
+                } else {
+                    dgrams as f64 / calls as f64
+                };
+                self.last_dgrams_per_syscall_bits
+                    .store(ratio.to_bits(), Ordering::Relaxed);
+                (dgrams, calls, ratio)
+            }
+            None => (0, 0, 0.0),
+        };
+
+        let resp = BlastSuccessResponse {
+            ok: true,
+            mode: self.backend.mode_name(),
+            txs_blasted: summary.txs_blasted,
+            txs_deduped: summary.txs_deduped,
+            txs_staged: summary.txs_staged,
+            streams_ok: summary.streams_ok,
+            streams_err: summary.streams_err,
+            elapsed_ms,
+            dispatch_tps,
+            stream_tps,
+            datagrams_sent,
+            sendmsg_x_calls,
+            datagrams_per_syscall,
+            mock_leaders_received: summary.mock_leaders_received,
+        };
+        (
+            200,
+            serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
+        )
+    }
+
     fn health_response(&self) -> HealthResponse {
         let (staged_files, staged_bytes) = self
             .stage_store
@@ -551,6 +605,18 @@ struct HealthResponse {
     total_mock_received: u64,
     last_dispatch_tps: f64,
     last_datagrams_per_syscall: f64,
+}
+
+#[derive(Default)]
+struct BlastSummary {
+    txs_blasted: usize,
+    txs_deduped: usize,
+    txs_staged: usize,
+    streams_ok: u64,
+    streams_err: u64,
+    elapsed: Option<Duration>,
+    udp_delta: Option<(u64, u64)>,
+    mock_leaders_received: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -967,7 +1033,7 @@ async fn read_http_request(
     max_body_bytes: usize,
 ) -> Result<ParsedHttpRequest, ReadRequestError> {
     let header_end = loop {
-        if let Some(pos) = find_double_crlf(buf) {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
         if buf.len() > MAX_HTTP_HEADER_BYTES {
@@ -1213,7 +1279,7 @@ async fn read_crlf_line(
     deadline: tokio::time::Instant,
 ) -> Result<String, ReadRequestError> {
     loop {
-        if let Some(pos) = find_crlf(buf) {
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
             let line = std::str::from_utf8(&buf[..pos])
                 .map_err(|_| ReadRequestError::BadRequest("invalid UTF-8 in chunk header"))?
                 .to_string();
@@ -1231,14 +1297,6 @@ async fn read_crlf_line(
             Err(_) => return Err(ReadRequestError::Timeout),
         }
     }
-}
-
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
 }
 
 async fn handle_tpu_blast(
@@ -1310,27 +1368,7 @@ async fn handle_tpu_blast(
 
     if matches!(state.backend, RelayBackend::MainnetDryRun { .. }) {
         // Strictly gated: zero mainnet QUIC streams, datagrams, or staged files without --confirm-mainnet-send.
-        state.total_batches.fetch_add(1, Ordering::Relaxed);
-        let resp = BlastSuccessResponse {
-            ok: true,
-            mode: state.backend.mode_name(),
-            txs_blasted: 0,
-            txs_deduped: 0,
-            txs_staged: 0,
-            streams_ok: 0,
-            streams_err: 0,
-            elapsed_ms: 0.0,
-            dispatch_tps: 0.0,
-            stream_tps: 0.0,
-            datagrams_sent: 0,
-            sendmsg_x_calls: 0,
-            datagrams_per_syscall: 0.0,
-            mock_leaders_received: 0,
-        };
-        return (
-            200,
-            serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
-        );
+        return state.record_and_format_blast(BlastSummary::default());
     }
 
     // Recent-signature dedup: skip immediate duplicate spam cleanly without breaking
@@ -1351,27 +1389,10 @@ async fn handle_tpu_blast(
     }
 
     if to_dispatch.is_empty() {
-        state.total_batches.fetch_add(1, Ordering::Relaxed);
-        let resp = BlastSuccessResponse {
-            ok: true,
-            mode: state.backend.mode_name(),
-            txs_blasted: 0,
+        return state.record_and_format_blast(BlastSummary {
             txs_deduped,
-            txs_staged: 0,
-            streams_ok: 0,
-            streams_err: 0,
-            elapsed_ms: 0.0,
-            dispatch_tps: 0.0,
-            stream_tps: 0.0,
-            datagrams_sent: 0,
-            sendmsg_x_calls: 0,
-            datagrams_per_syscall: 0.0,
-            mock_leaders_received: 0,
-        };
-        return (
-            200,
-            serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
-        );
+            ..Default::default()
+        });
     }
 
     // Optional bounded atomic raw-tx staging for verified post_chunk transactions.
@@ -1492,61 +1513,31 @@ async fn handle_tpu_blast(
             }
 
             let elapsed = t0.elapsed();
-            let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-            let secs = elapsed.as_secs_f64().max(1e-9);
-            let dispatch_tps = txs_count as f64 / secs;
-            let stream_tps = streams_ok as f64 / secs;
-
             let udp_after = pool.udp_stats_snapshot();
-            let datagrams_sent = udp_after
-                .datagrams_sent
-                .saturating_sub(udp_before.datagrams_sent);
-            let sendmsg_x_calls = udp_after
-                .sendmsg_x_calls
-                .saturating_sub(udp_before.sendmsg_x_calls);
-            let datagrams_per_syscall = if sendmsg_x_calls == 0 {
-                0.0
-            } else {
-                datagrams_sent as f64 / sendmsg_x_calls as f64
-            };
-
+            let udp_delta = (
+                udp_after
+                    .datagrams_sent
+                    .saturating_sub(udp_before.datagrams_sent),
+                udp_after
+                    .sendmsg_x_calls
+                    .saturating_sub(udp_before.sendmsg_x_calls),
+            );
             let mock_leaders_received: u64 = validators
                 .iter()
                 .enumerate()
                 .map(|(i, v)| v.stats().valid_txs.saturating_sub(before_valid[i]))
                 .sum();
 
-            state.total_batches.fetch_add(1, Ordering::Relaxed);
-            state
-                .total_txs_blasted
-                .fetch_add(txs_count as u64, Ordering::Relaxed);
-            state
-                .last_dispatch_tps_bits
-                .store(dispatch_tps.to_bits(), Ordering::Relaxed);
-            state
-                .last_dgrams_per_syscall_bits
-                .store(datagrams_per_syscall.to_bits(), Ordering::Relaxed);
-
-            let resp = BlastSuccessResponse {
-                ok: true,
-                mode: state.backend.mode_name(),
+            state.record_and_format_blast(BlastSummary {
                 txs_blasted: txs_count,
                 txs_deduped,
                 txs_staged,
                 streams_ok,
                 streams_err,
-                elapsed_ms,
-                dispatch_tps,
-                stream_tps,
-                datagrams_sent,
-                sendmsg_x_calls,
-                datagrams_per_syscall,
+                elapsed: Some(elapsed),
+                udp_delta: Some(udp_delta),
                 mock_leaders_received,
-            };
-            (
-                200,
-                serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
-            )
+            })
         }
         RelayBackend::MainnetDryRun { .. } => unreachable!("handled above"),
         RelayBackend::MainnetLive {
@@ -1601,55 +1592,25 @@ async fn handle_tpu_blast(
             }
 
             let elapsed = t0.elapsed();
-            let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-            let secs = elapsed.as_secs_f64().max(1e-9);
-            let dispatch_tps = txs_count as f64 / secs;
-            let stream_tps = streams_ok as f64 / secs;
-
             let udp_after = pool.udp_stats_snapshot();
-            let datagrams_sent = udp_after
-                .datagrams_sent
-                .saturating_sub(udp_before.datagrams_sent);
-            let sendmsg_x_calls = udp_after
-                .sendmsg_x_calls
-                .saturating_sub(udp_before.sendmsg_x_calls);
-            let datagrams_per_syscall = if sendmsg_x_calls == 0 {
-                0.0
-            } else {
-                datagrams_sent as f64 / sendmsg_x_calls as f64
-            };
-
-            state.total_batches.fetch_add(1, Ordering::Relaxed);
-            state
-                .total_txs_blasted
-                .fetch_add(txs_count as u64, Ordering::Relaxed);
-            state
-                .last_dispatch_tps_bits
-                .store(dispatch_tps.to_bits(), Ordering::Relaxed);
-            state
-                .last_dgrams_per_syscall_bits
-                .store(datagrams_per_syscall.to_bits(), Ordering::Relaxed);
-
-            let resp = BlastSuccessResponse {
-                ok: true,
-                mode: state.backend.mode_name(),
+            let udp_delta = (
+                udp_after
+                    .datagrams_sent
+                    .saturating_sub(udp_before.datagrams_sent),
+                udp_after
+                    .sendmsg_x_calls
+                    .saturating_sub(udp_before.sendmsg_x_calls),
+            );
+            state.record_and_format_blast(BlastSummary {
                 txs_blasted: txs_count,
                 txs_deduped,
                 txs_staged,
                 streams_ok,
                 streams_err,
-                elapsed_ms,
-                dispatch_tps,
-                stream_tps,
-                datagrams_sent,
-                sendmsg_x_calls,
-                datagrams_per_syscall,
+                elapsed: Some(elapsed),
+                udp_delta: Some(udp_delta),
                 mock_leaders_received: 0,
-            };
-            (
-                200,
-                serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
-            )
+            })
         }
         RelayBackend::SurfpoolRpc { rpc_url, http } => {
             let t0 = Instant::now();
@@ -1725,40 +1686,16 @@ async fn handle_tpu_blast(
                 }
             }
 
-            let elapsed = t0.elapsed();
-            let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-            let secs = elapsed.as_secs_f64().max(1e-9);
-            let dispatch_tps = txs_count as f64 / secs;
-            let stream_tps = streams_ok as f64 / secs;
-
-            state.total_batches.fetch_add(1, Ordering::Relaxed);
-            state
-                .total_txs_blasted
-                .fetch_add(txs_count as u64, Ordering::Relaxed);
-            state
-                .last_dispatch_tps_bits
-                .store(dispatch_tps.to_bits(), Ordering::Relaxed);
-
-            let resp = BlastSuccessResponse {
-                ok: true,
-                mode: state.backend.mode_name(),
+            state.record_and_format_blast(BlastSummary {
                 txs_blasted: txs_count,
                 txs_deduped,
                 txs_staged,
                 streams_ok,
                 streams_err,
-                elapsed_ms,
-                dispatch_tps,
-                stream_tps,
-                datagrams_sent: 0,
-                sendmsg_x_calls: 0,
-                datagrams_per_syscall: 0.0,
+                elapsed: Some(t0.elapsed()),
+                udp_delta: None,
                 mock_leaders_received: 0,
-            };
-            (
-                200,
-                serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":true}".to_vec()),
-            )
+            })
         }
     }
 }
@@ -1790,79 +1727,57 @@ fn decode_blast_payload(
 
 /// Decode a length-prefixed binary bundle: repeated `[u16 LE len][raw tx bytes]`.
 pub fn decode_binary_bundle(body: &[u8], max_batch: usize) -> Result<Vec<Bytes>, (u16, Vec<u8>)> {
-    if body.is_empty() {
-        return Err((
+    decode_length_prefixed_bundle(body, Some(max_batch)).map_err(|err| match err {
+        BundleDecodeError::Empty => (
             400,
             serialize_error("empty binary transaction bundle", None, "EmptyBatch", None),
-        ));
-    }
-
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < body.len() {
-        let tx_index = out.len();
-        if tx_index >= max_batch {
-            return Err((
-                400,
-                serialize_error(
-                    format!("batch exceeds max_batch limit of {max_batch} transactions"),
-                    Some(tx_index),
-                    "BatchTooLarge",
-                    None,
-                ),
-            ));
-        }
-        if pos + 2 > body.len() {
-            return Err((
-                400,
-                serialize_error(
-                    "truncated u16 length prefix in binary bundle",
-                    Some(tx_index),
-                    "MalformedTransaction",
-                    None,
-                ),
-            ));
-        }
-        let frame_len = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
-        pos += 2;
-        if frame_len == 0 {
-            return Err((
-                400,
-                serialize_error(
-                    "zero-length transaction frame in binary bundle",
-                    Some(tx_index),
-                    "MalformedTransaction",
-                    None,
-                ),
-            ));
-        }
-        if frame_len > MAX_TX_V1_SIZE {
-            return Err((
-                413,
-                serialize_error(
-                    format!("transaction frame size {frame_len} exceeds max {MAX_TX_V1_SIZE} bytes"),
-                    Some(tx_index),
-                    format!("{:?}", FilterRejectReason::OversizedTransaction),
-                    None,
-                ),
-            ));
-        }
-        if pos + frame_len > body.len() {
-            return Err((
-                400,
-                serialize_error(
-                    "truncated transaction frame in binary bundle",
-                    Some(tx_index),
-                    "MalformedTransaction",
-                    None,
-                ),
-            ));
-        }
-        out.push(Bytes::copy_from_slice(&body[pos..pos + frame_len]));
-        pos += frame_len;
-    }
-
-    Ok(out)
+        ),
+        BundleDecodeError::BatchTooLarge { index, max } => (
+            400,
+            serialize_error(
+                format!("batch exceeds max_batch limit of {max} transactions"),
+                Some(index),
+                "BatchTooLarge",
+                None,
+            ),
+        ),
+        BundleDecodeError::TruncatedLength { index } => (
+            400,
+            serialize_error(
+                "truncated u16 length prefix in binary bundle",
+                Some(index),
+                "MalformedTransaction",
+                None,
+            ),
+        ),
+        BundleDecodeError::ZeroLength { index } => (
+            400,
+            serialize_error(
+                "zero-length transaction frame in binary bundle",
+                Some(index),
+                "MalformedTransaction",
+                None,
+            ),
+        ),
+        BundleDecodeError::Oversized { index, len } => (
+            413,
+            serialize_error(
+                format!("transaction frame size {len} exceeds max {MAX_TX_V1_SIZE} bytes"),
+                Some(index),
+                format!("{:?}", FilterRejectReason::OversizedTransaction),
+                None,
+            ),
+        ),
+        BundleDecodeError::TruncatedFrame { index } => (
+            400,
+            serialize_error(
+                "truncated transaction frame in binary bundle",
+                Some(index),
+                "MalformedTransaction",
+                None,
+            ),
+        ),
+    })
 }
 
 fn decode_json_batch(body: &[u8], max_batch: usize) -> Result<Vec<Bytes>, (u16, Vec<u8>)> {

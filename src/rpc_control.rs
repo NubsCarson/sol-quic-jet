@@ -117,10 +117,6 @@ impl RpcControlClient {
         })
     }
 
-    pub fn rpc_url(&self) -> &str {
-        &self.rpc_url
-    }
-
     async fn rpc_call<T: for<'de> Deserialize<'de>>(
         &self,
         method: &str,

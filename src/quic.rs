@@ -358,41 +358,6 @@ impl JetQuicPool {
         }
     }
 
-    /// Fan out a single transaction in parallel across deduplicated target leader addresses
-    /// (fire-and-forget uni streams). Returns number of targets where a warm connection was found
-    /// and a send task was dispatched.
-    pub fn send_tx_fanout_spawn(self: &Arc<Self>, peers: &[SocketAddr], tx: Bytes) -> usize {
-        let mut dispatched = 0usize;
-        let mut seen = [Option::<SocketAddr>::None; 16];
-        let mut seen_len = 0usize;
-
-        for &peer in peers {
-            if seen[..seen_len].contains(&Some(peer)) {
-                continue;
-            }
-            if seen_len < seen.len() {
-                seen[seen_len] = Some(peer);
-                seen_len += 1;
-            }
-            if let Some(conn) = self.get_warm_connection(peer) {
-                let payload = tx.clone();
-                let pool = self.clone();
-                tokio::spawn(async move {
-                    match send_tx_on_connection(&conn, payload).await {
-                        Ok(()) => {
-                            pool.streams_sent.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(_) => {
-                            pool.streams_failed.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                });
-                dispatched += 1;
-            }
-        }
-        dispatched
-    }
-
     /// Wait-free count of unique peers that currently have at least one live warm QUIC connection.
     pub fn count_warm_peers(&self, peers: &[SocketAddr]) -> usize {
         peers
@@ -633,53 +598,57 @@ impl MockTpuValidator {
         self.socket.stats().reset();
     }
 
-    pub fn set_target_txs(&self, target: u64) {
-        self.target_txs.store(target, Ordering::Relaxed);
-        if self.stats.valid_txs.load(Ordering::Relaxed) >= target {
-            self.done_notify.notify_waiters();
-        }
-    }
-
     pub async fn wait_until_valid_txs(&self, target: u64, timeout: Duration) -> bool {
-        self.set_target_txs(target);
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if self.stats.valid_txs.load(Ordering::Relaxed) >= target {
-                return true;
-            }
-            let notified = self.done_notify.notified();
-            if self.stats.valid_txs.load(Ordering::Relaxed) >= target {
-                return true;
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return self.stats.valid_txs.load(Ordering::Relaxed) >= target;
-            }
-        }
+        wait_for_atomic_target(
+            &self.stats.valid_txs,
+            &self.target_txs,
+            &self.done_notify,
+            target,
+            timeout,
+        )
+        .await
     }
 
     pub async fn wait_until_streams_received(&self, target: u64, timeout: Duration) -> bool {
-        self.target_streams.store(target, Ordering::Relaxed);
-        if self.stats.streams_received.load(Ordering::Relaxed) >= target {
-            self.streams_notify.notify_waiters();
-            return true;
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if self.stats.streams_received.load(Ordering::Relaxed) >= target {
-                return true;
-            }
-            let notified = self.streams_notify.notified();
-            if self.stats.streams_received.load(Ordering::Relaxed) >= target {
-                return true;
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return self.stats.streams_received.load(Ordering::Relaxed) >= target;
-            }
-        }
+        wait_for_atomic_target(
+            &self.stats.streams_received,
+            &self.target_streams,
+            &self.streams_notify,
+            target,
+            timeout,
+        )
+        .await
     }
 
     pub fn shutdown(&self) {
         self.endpoint.close(0u32.into(), b"done");
+    }
+}
+
+async fn wait_for_atomic_target(
+    counter: &AtomicU64,
+    target_slot: &AtomicU64,
+    notify: &Notify,
+    target: u64,
+    timeout: Duration,
+) -> bool {
+    target_slot.store(target, Ordering::Relaxed);
+    if counter.load(Ordering::Relaxed) >= target {
+        notify.notify_waiters();
+        return true;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if counter.load(Ordering::Relaxed) >= target {
+            return true;
+        }
+        let notified = notify.notified();
+        if counter.load(Ordering::Relaxed) >= target {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return counter.load(Ordering::Relaxed) >= target;
+        }
     }
 }
 
@@ -707,7 +676,6 @@ mod tests {
             &payer,
             [0x11; 32],
             [0x22; 32],
-            &[],
             TxV1Config::default(),
             128,
             MAX_TX_V1_SIZE,

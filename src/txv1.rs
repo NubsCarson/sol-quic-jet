@@ -440,75 +440,105 @@ pub fn build_v1_transaction(
     })
 }
 
-/// Build a single exact-size (default 4,096 bytes) single-instruction v1 transaction
-/// with a fast zero-overhead layout and deterministic unique payload per nonce.
-pub fn build_exact_size_v1_tx(
-    signer: &SigningKey,
-    recent_blockhash: Hash,
-    program_id: Pubkey,
-    extra_accounts: &[AccountMeta],
-    config: TxV1Config,
-    nonce: u64,
-    target_size: usize,
-) -> Result<BuiltTxV1, TxV1Error> {
-    if target_size > MAX_TX_V1_SIZE {
-        return Err(TxV1Error::TransactionTooLarge(target_size));
+/// Shared zero-copy instruction view used by both v1 and legacy transaction parsers.
+#[derive(Debug, Clone, Copy)]
+pub struct ParsedInstruction<'a> {
+    pub program_idx: usize,
+    pub accounts: &'a [u8],
+    pub data: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ed25519VerifyError {
+    InvalidPubkey(usize),
+    InvalidSignature(usize),
+    BadSlice,
+}
+
+/// Verify `num_sigs` Ed25519 signatures from packed 32-byte account keys and 64-byte signatures
+/// against `message`.
+pub fn verify_ed25519_signatures(
+    accounts: &[u8],
+    signatures: &[u8],
+    num_sigs: usize,
+    message: &[u8],
+) -> Result<(), Ed25519VerifyError> {
+    for s in 0..num_sigs {
+        let pk_bytes: [u8; 32] = accounts
+            .get(s * 32..(s + 1) * 32)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or(Ed25519VerifyError::BadSlice)?;
+        let sig_bytes: [u8; 64] = signatures
+            .get(s * 64..(s + 1) * 64)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or(Ed25519VerifyError::BadSlice)?;
+        let vk = VerifyingKey::from_bytes(&pk_bytes)
+            .map_err(|_| Ed25519VerifyError::InvalidPubkey(s))?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify(message, &sig)
+            .map_err(|_| Ed25519VerifyError::InvalidSignature(s))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleDecodeError {
+    Empty,
+    BatchTooLarge { index: usize, max: usize },
+    TruncatedLength { index: usize },
+    ZeroLength { index: usize },
+    Oversized { index: usize, len: usize },
+    TruncatedFrame { index: usize },
+}
+
+/// Decode a length-prefixed binary bundle: repeated `[u16 LE len][raw tx bytes]`.
+pub fn decode_length_prefixed_bundle(
+    body: &[u8],
+    max_batch: Option<usize>,
+) -> Result<Vec<Bytes>, BundleDecodeError> {
+    if body.is_empty() {
+        return Err(BundleDecodeError::Empty);
     }
 
-    let fee_payer = signer.verifying_key().to_bytes();
-    let mut ix_accounts = Vec::with_capacity(extra_accounts.len() + 1);
-    ix_accounts.push(AccountMeta::new(fee_payer, true, true));
-    ix_accounts.extend_from_slice(extra_accounts);
-
-    // Compute exact overhead with empty instruction data first.
-    let probe_ix = Instruction {
-        program_id,
-        accounts: ix_accounts.clone(),
-        data: Vec::new(),
-    };
-    let compiled = compile_accounts(fee_payer, std::slice::from_ref(&probe_ix))?;
-    let fixed_overhead = 4
-        + 4
-        + 32
-        + 2
-        + compiled.keys.len() * 32
-        + config.encoded_values_len()
-        + 4
-        + ix_accounts.len()
-        + SIGNATURE_LEN;
-
-    if target_size < fixed_overhead {
-        return Err(TxV1Error::TargetSizeTooSmall {
-            target: target_size,
-            overhead: fixed_overhead,
-        });
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let index = out.len();
+        if let Some(max) = max_batch
+            && index >= max
+        {
+            return Err(BundleDecodeError::BatchTooLarge { index, max });
+        }
+        if pos + 2 > body.len() {
+            return Err(BundleDecodeError::TruncatedLength { index });
+        }
+        let frame_len = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2;
+        if frame_len == 0 {
+            return Err(BundleDecodeError::ZeroLength { index });
+        }
+        if frame_len > MAX_TX_V1_SIZE {
+            return Err(BundleDecodeError::Oversized {
+                index,
+                len: frame_len,
+            });
+        }
+        if pos + frame_len > body.len() {
+            return Err(BundleDecodeError::TruncatedFrame { index });
+        }
+        out.push(Bytes::copy_from_slice(&body[pos..pos + frame_len]));
+        pos += frame_len;
     }
 
-    let data_len = target_size - fixed_overhead;
-    let mut data = vec![0u8; data_len];
-    let nonce_bytes = nonce.to_le_bytes();
-    let prefix = data_len.min(8);
-    data[..prefix].copy_from_slice(&nonce_bytes[..prefix]);
-    for (i, b) in data[prefix..].iter_mut().enumerate() {
-        *b = ((i as u64).wrapping_mul(31).wrapping_add(nonce)) as u8;
-    }
-
-    let ix = Instruction {
-        program_id,
-        accounts: ix_accounts,
-        data,
-    };
-    build_v1_transaction(signer, &[ix], recent_blockhash, config)
+    Ok(out)
 }
 
 /// Generate and sign `count` exact-size (e.g. 4,096-byte) v1 transactions in parallel
 /// across all CPU cores using rayon.
-#[allow(clippy::too_many_arguments)]
 pub fn generate_v1_batch_parallel(
     signer: &SigningKey,
     recent_blockhash: Hash,
     program_id: Pubkey,
-    extra_accounts: &[AccountMeta],
     config: TxV1Config,
     count: usize,
     target_size: usize,
@@ -519,9 +549,7 @@ pub fn generate_v1_batch_parallel(
     }
 
     let fee_payer = signer.verifying_key().to_bytes();
-    let mut ix_accounts = Vec::with_capacity(extra_accounts.len() + 1);
-    ix_accounts.push(AccountMeta::new(fee_payer, true, true));
-    ix_accounts.extend_from_slice(extra_accounts);
+    let ix_accounts = vec![AccountMeta::new(fee_payer, true, true)];
 
     let probe_ix = Instruction {
         program_id,
@@ -640,8 +668,8 @@ pub fn generate_v1_batch_parallel(
     Ok(txs)
 }
 
-/// Zero-copy parsed view of a v1 wire transaction, used to validate incoming
-/// 4 KB transactions and Ed25519 signatures on the mock TPU QUIC validator.
+/// Zero-copy parsed view of a v1 wire transaction, shared by both the relay allowlist
+/// filter and the mock TPU QUIC validator.
 #[derive(Debug)]
 pub struct ParsedTxV1<'a> {
     pub num_required_signatures: u8,
@@ -652,17 +680,19 @@ pub struct ParsedTxV1<'a> {
     pub num_instructions: u8,
     pub num_accounts: u8,
     pub accounts: &'a [u8],
+    pub instructions: Vec<ParsedInstruction<'a>>,
     pub message: &'a [u8],
     pub signatures: &'a [u8],
 }
 
 impl<'a> ParsedTxV1<'a> {
-    pub fn parse_and_verify(raw: &'a [u8]) -> Result<Self, TxV1Error> {
+    /// Structurally parse a SIMD-0296/0385 v1 wire transaction without running Ed25519 verification.
+    pub fn parse(raw: &'a [u8]) -> Result<Self, TxV1Error> {
         if raw.is_empty() || raw.len() > MAX_TX_V1_SIZE {
             return Err(TxV1Error::ParseError("invalid transaction length"));
         }
         if raw.len() < 42 {
-            return Err(TxV1Error::ParseError("truncated header"));
+            return Err(TxV1Error::ParseError("txv1 truncated header"));
         }
         if raw[0] != V1_VERSION_BYTE {
             return Err(TxV1Error::ParseError("invalid v1 version byte"));
@@ -672,93 +702,122 @@ impl<'a> ParsedTxV1<'a> {
         let num_readonly_signed_accounts = raw[2];
         let num_readonly_unsigned_accounts = raw[3];
         if num_required_signatures == 0 {
-            return Err(TxV1Error::ParseError("zero required signatures"));
+            return Err(TxV1Error::ParseError("txv1 zero required signatures"));
         }
 
         let config_mask = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
         // Bits 0 and 1 must either both be set (u64 priority fee) or both be zero.
         let fee_bits = config_mask & CONFIG_BIT_PRIORITY_FEE;
         if fee_bits != 0 && fee_bits != CONFIG_BIT_PRIORITY_FEE {
-            return Err(TxV1Error::ParseError("invalid priority fee config mask bits"));
+            return Err(TxV1Error::ParseError(
+                "txv1 invalid priority fee config mask bits",
+            ));
         }
         // Only bits 0..=4 are defined in SIMD-0385.
         if (config_mask & !0x1f) != 0 {
-            return Err(TxV1Error::ParseError("unknown config mask bits"));
+            return Err(TxV1Error::ParseError("txv1 unknown config mask bits"));
         }
 
         let recent_blockhash = &raw[8..40];
         let num_instructions = raw[40];
         let num_accounts = raw[41];
+        let num_sigs = num_required_signatures as usize;
+        let num_accts = num_accounts as usize;
+        let num_ixs = num_instructions as usize;
 
-        if num_accounts as usize > MAX_ACCOUNTS || num_instructions as usize > MAX_INSTRUCTIONS {
-            return Err(TxV1Error::ParseError("account or instruction count exceeds 64"));
+        if num_accts > MAX_ACCOUNTS {
+            return Err(TxV1Error::ParseError("txv1 account count exceeds 64"));
         }
-        if num_required_signatures > num_accounts {
-            return Err(TxV1Error::ParseError("more signers than accounts"));
+        if num_ixs > MAX_INSTRUCTIONS {
+            return Err(TxV1Error::ParseError("txv1 instruction count exceeds 64"));
+        }
+        if num_sigs > num_accts {
+            return Err(TxV1Error::ParseError(
+                "txv1 required signatures exceed account count",
+            ));
+        }
+        if num_readonly_signed_accounts >= num_required_signatures {
+            return Err(TxV1Error::ParseError(
+                "txv1 fee payer must be a writable signer",
+            ));
+        }
+        if (num_readonly_unsigned_accounts as usize) > (num_accts - num_sigs) {
+            return Err(TxV1Error::ParseError(
+                "txv1 readonly unsigned accounts exceed unsigned account count",
+            ));
         }
 
         let mut offset = 42usize;
-        let accounts_bytes_len = (num_accounts as usize) * 32;
-        if offset + accounts_bytes_len > raw.len() {
-            return Err(TxV1Error::ParseError("truncated account keys"));
+        let accounts_end = offset
+            .checked_add(num_accts * 32)
+            .ok_or(TxV1Error::ParseError("txv1 account offset overflow"))?;
+        if accounts_end > raw.len() {
+            return Err(TxV1Error::ParseError("txv1 truncated account keys"));
         }
-        let accounts = &raw[offset..offset + accounts_bytes_len];
-        offset += accounts_bytes_len;
+        let accounts = &raw[offset..accounts_end];
+        offset = accounts_end;
 
         // Config values: 4 bytes per set bit in bits 0..=4.
-        let config_bytes_len = (config_mask.count_ones() as usize) * 4;
-        if offset + config_bytes_len > raw.len() {
-            return Err(TxV1Error::ParseError("truncated config values"));
+        let config_end = offset
+            .checked_add((config_mask.count_ones() as usize) * 4)
+            .ok_or(TxV1Error::ParseError("txv1 config offset overflow"))?;
+        if config_end > raw.len() {
+            return Err(TxV1Error::ParseError("txv1 truncated config values"));
         }
-        offset += config_bytes_len;
+        offset = config_end;
 
         // Instruction headers: 4 bytes each -> (program_id_idx, num_accts, data_len u16 LE).
-        let ix_headers_len = (num_instructions as usize) * 4;
-        if offset + ix_headers_len > raw.len() {
-            return Err(TxV1Error::ParseError("truncated instruction headers"));
+        let ix_headers_end = offset
+            .checked_add(num_ixs * 4)
+            .ok_or(TxV1Error::ParseError("txv1 instruction header overflow"))?;
+        if ix_headers_end > raw.len() {
+            return Err(TxV1Error::ParseError("txv1 truncated instruction headers"));
         }
-        let ix_headers = &raw[offset..offset + ix_headers_len];
-        offset += ix_headers_len;
+        let ix_headers = &raw[offset..ix_headers_end];
+        offset = ix_headers_end;
 
-        for i in 0..(num_instructions as usize) {
+        let mut instructions = Vec::with_capacity(num_ixs);
+        for i in 0..num_ixs {
             let h = &ix_headers[i * 4..(i + 1) * 4];
-            let prog_idx = h[0];
+            let program_idx = h[0] as usize;
             let acct_count = h[1] as usize;
             let data_len = u16::from_le_bytes([h[2], h[3]]) as usize;
-            if prog_idx >= num_accounts {
-                return Err(TxV1Error::ParseError("program index out of bounds"));
+            if program_idx >= num_accts {
+                return Err(TxV1Error::ParseError(
+                    "txv1 instruction program_id_index out of bounds",
+                ));
             }
-            if offset + acct_count + data_len > raw.len() {
-                return Err(TxV1Error::ParseError("truncated instruction payload"));
+            let payload_end = offset
+                .checked_add(acct_count)
+                .and_then(|n| n.checked_add(data_len))
+                .ok_or(TxV1Error::ParseError("txv1 instruction payload overflow"))?;
+            if payload_end > raw.len() {
+                return Err(TxV1Error::ParseError("txv1 truncated instruction payload"));
             }
-            for &a_idx in &raw[offset..offset + acct_count] {
-                if a_idx >= num_accounts {
-                    return Err(TxV1Error::ParseError("account index out of bounds"));
+            let ix_accts = &raw[offset..offset + acct_count];
+            for &a_idx in ix_accts {
+                if (a_idx as usize) >= num_accts {
+                    return Err(TxV1Error::ParseError(
+                        "txv1 instruction account index out of bounds",
+                    ));
                 }
             }
-            offset += acct_count + data_len;
+            let ix_data = &raw[offset + acct_count..payload_end];
+            offset = payload_end;
+            instructions.push(ParsedInstruction {
+                program_idx,
+                accounts: ix_accts,
+                data: ix_data,
+            });
         }
 
-        let sigs_len = (num_required_signatures as usize) * SIGNATURE_LEN;
-        if offset + sigs_len != raw.len() {
-            return Err(TxV1Error::ParseError("signature section size mismatch"));
-        }
-
-        let message = &raw[..offset];
-        let signatures = &raw[offset..];
-
-        // Verify every signer's Ed25519 signature over the message bytes.
-        for s in 0..(num_required_signatures as usize) {
-            let pk_bytes: [u8; 32] = accounts[s * 32..(s + 1) * 32]
-                .try_into()
-                .map_err(|_| TxV1Error::ParseError("bad pubkey slice"))?;
-            let sig_bytes: [u8; 64] = signatures[s * 64..(s + 1) * 64]
-                .try_into()
-                .map_err(|_| TxV1Error::ParseError("bad signature slice"))?;
-            let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| TxV1Error::InvalidSignature)?;
-            let sig = Signature::from_bytes(&sig_bytes);
-            vk.verify(message, &sig)
-                .map_err(|_| TxV1Error::InvalidSignature)?;
+        let expected_total = offset
+            .checked_add(num_sigs * SIGNATURE_LEN)
+            .ok_or(TxV1Error::ParseError("txv1 total length overflow"))?;
+        if expected_total != raw.len() {
+            return Err(TxV1Error::ParseError(
+                "txv1 trailing or missing signature bytes",
+            ));
         }
 
         Ok(Self {
@@ -770,9 +829,27 @@ impl<'a> ParsedTxV1<'a> {
             num_instructions,
             num_accounts,
             accounts,
-            message,
-            signatures,
+            instructions,
+            message: &raw[..offset],
+            signatures: &raw[offset..],
         })
+    }
+
+    pub fn parse_and_verify(raw: &'a [u8]) -> Result<Self, TxV1Error> {
+        let parsed = Self::parse(raw)?;
+        verify_ed25519_signatures(
+            parsed.accounts,
+            parsed.signatures,
+            parsed.num_required_signatures as usize,
+            parsed.message,
+        )
+        .map_err(|err| match err {
+            Ed25519VerifyError::BadSlice => TxV1Error::ParseError("bad signature or pubkey slice"),
+            Ed25519VerifyError::InvalidPubkey(_) | Ed25519VerifyError::InvalidSignature(_) => {
+                TxV1Error::InvalidSignature
+            }
+        })?;
+        Ok(parsed)
     }
 }
 
@@ -808,22 +885,12 @@ pub fn load_raw_txs_from_path(path: &Path) -> Result<Vec<Bytes>, TxV1Error> {
         return Ok(vec![Bytes::from(data)]);
     }
 
-    // Length-prefixed binary stream: [u16 LE len][bytes]...
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < data.len() {
-        if pos + 2 > data.len() {
-            return Err(TxV1Error::ParseError("truncated length prefix in tx bundle"));
+    decode_length_prefixed_bundle(&data, None).map_err(|err| match err {
+        BundleDecodeError::TruncatedLength { .. } => {
+            TxV1Error::ParseError("truncated length prefix in tx bundle")
         }
-        let len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-        pos += 2;
-        if len == 0 || len > MAX_TX_V1_SIZE || pos + len > data.len() {
-            return Err(TxV1Error::ParseError("invalid frame length in tx bundle"));
-        }
-        out.push(Bytes::copy_from_slice(&data[pos..pos + len]));
-        pos += len;
-    }
-    Ok(out)
+        _ => TxV1Error::ParseError("invalid frame length in tx bundle"),
+    })
 }
 
 #[cfg(test)]
@@ -994,7 +1061,7 @@ mod tests {
         assert_eq!(cfg.config_mask(), 0b0_1111);
 
         let batch =
-            generate_v1_batch_parallel(&signer, bh, prog, &[], cfg, 64, MAX_TX_V1_SIZE, 100)
+            generate_v1_batch_parallel(&signer, bh, prog, cfg, 64, MAX_TX_V1_SIZE, 100)
                 .unwrap();
         assert_eq!(batch.len(), 64);
         for tx in &batch {

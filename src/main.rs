@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use tokio::sync::{Semaphore, watch};
 
 use sol_quic_jet::bench::{BenchConfig, print_bench_report, run_local_benchmark};
@@ -85,50 +85,7 @@ enum Command {
     },
 
     /// Direct-to-leader parallel 4 KB QUIC sender (STRICTLY GATED behind --confirm-mainnet-send).
-    SendMainnet {
-        /// Explicit safety gate required before sending ANY mainnet transaction.
-        #[arg(long, default_value_t = false)]
-        confirm_mainnet_send: bool,
-        /// Solana RPC URL (background control plane only, NEVER on the send hotpath).
-        #[arg(long, default_value = MAINNET_RPC_URL)]
-        rpc_url: String,
-        /// Number of independent QUIC endpoints / random Ed25519 identities / UDP sockets.
-        #[arg(long, default_value_t = 5)]
-        endpoints: usize,
-        /// Number of upcoming leaders to fan out each transaction to in parallel.
-        #[arg(long, default_value_t = 4)]
-        fanout: usize,
-        /// Upcoming leader slots to pre-warm ahead of schedule.
-        #[arg(long, default_value_t = 32)]
-        lookahead_slots: u64,
-        /// Prefer tpuForwardsQuic over tpuQuic.
-        #[arg(long, default_value_t = false)]
-        prefer_forwards: bool,
-        /// Path to pre-signed raw wire transaction file, directory, or length-prefixed bundle.
-        #[arg(long)]
-        raw_tx_path: Option<PathBuf>,
-        /// Path to Solana payer keypair JSON file (when building txv1 txs directly).
-        #[arg(long)]
-        keypair: Option<PathBuf>,
-        /// Target program ID (base58) when building txv1 transactions directly.
-        #[arg(long)]
-        program_id: Option<String>,
-        /// Number of txv1 transactions to build and send when using --keypair.
-        #[arg(long, default_value_t = 1)]
-        count: usize,
-        /// Exact byte size of built txv1 transactions (up to 4096 bytes).
-        #[arg(long, default_value_t = MAX_TX_V1_SIZE)]
-        tx_size: usize,
-        /// Optional priority fee in micro-lamports per CU (sets SIMD-0385 config mask bits 0+1).
-        #[arg(long)]
-        priority_fee: Option<u64>,
-        /// Optional compute unit limit (sets SIMD-0385 config mask bit 2).
-        #[arg(long, default_value_t = 200_000)]
-        compute_unit_limit: u32,
-        /// Maximum concurrent QUIC uni streams.
-        #[arg(long, default_value_t = 64)]
-        concurrency: usize,
-    },
+    SendMainnet(SendMainnetArgs),
 
     /// Run stateless IQLabs-only HTTP-to-QUIC TPU relay for browser-signed 4 KB txv1 bursts.
     Relay {
@@ -187,6 +144,52 @@ enum Command {
         #[arg(long)]
         surfpool_rpc: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct SendMainnetArgs {
+    /// Explicit safety gate required before sending ANY mainnet transaction.
+    #[arg(long, default_value_t = false)]
+    confirm_mainnet_send: bool,
+    /// Solana RPC URL (background control plane only, NEVER on the send hotpath).
+    #[arg(long, default_value = MAINNET_RPC_URL)]
+    rpc_url: String,
+    /// Number of independent QUIC endpoints / random Ed25519 identities / UDP sockets.
+    #[arg(long, default_value_t = 5)]
+    endpoints: usize,
+    /// Number of upcoming leaders to fan out each transaction to in parallel.
+    #[arg(long, default_value_t = 4)]
+    fanout: usize,
+    /// Upcoming leader slots to pre-warm ahead of schedule.
+    #[arg(long, default_value_t = 32)]
+    lookahead_slots: u64,
+    /// Prefer tpuForwardsQuic over tpuQuic.
+    #[arg(long, default_value_t = false)]
+    prefer_forwards: bool,
+    /// Path to pre-signed raw wire transaction file, directory, or length-prefixed bundle.
+    #[arg(long)]
+    raw_tx_path: Option<PathBuf>,
+    /// Path to Solana payer keypair JSON file (when building txv1 txs directly).
+    #[arg(long)]
+    keypair: Option<PathBuf>,
+    /// Target program ID (base58) when building txv1 transactions directly.
+    #[arg(long)]
+    program_id: Option<String>,
+    /// Number of txv1 transactions to build and send when using --keypair.
+    #[arg(long, default_value_t = 1)]
+    count: usize,
+    /// Exact byte size of built txv1 transactions (up to 4096 bytes).
+    #[arg(long, default_value_t = MAX_TX_V1_SIZE)]
+    tx_size: usize,
+    /// Optional priority fee in micro-lamports per CU (sets SIMD-0385 config mask bits 0+1).
+    #[arg(long)]
+    priority_fee: Option<u64>,
+    /// Optional compute unit limit (sets SIMD-0385 config mask bit 2).
+    #[arg(long, default_value_t = 200_000)]
+    compute_unit_limit: u32,
+    /// Maximum concurrent QUIC uni streams.
+    #[arg(long, default_value_t = 64)]
+    concurrency: usize,
 }
 
 #[tokio::main]
@@ -249,46 +252,15 @@ async fn main() -> Result<()> {
             run_probe_mainnet(rpc_url, lookahead_slots, leaders, endpoints, prefer_forwards).await
         }
 
-        Command::SendMainnet {
-            confirm_mainnet_send,
-            rpc_url,
-            endpoints,
-            fanout,
-            lookahead_slots,
-            prefer_forwards,
-            raw_tx_path,
-            keypair,
-            program_id,
-            count,
-            tx_size,
-            priority_fee,
-            compute_unit_limit,
-            concurrency,
-        } => {
+        Command::SendMainnet(args) => {
             // Strict safety gate: refuse immediately before any network activity or signing.
-            if !confirm_mainnet_send {
+            if !args.confirm_mainnet_send {
                 bail!(
                     "REFUSED: send-mainnet requires explicit --confirm-mainnet-send flag. \
                      Use `bench` for local benchmarks or `probe-mainnet` for read-only mainnet checks."
                 );
             }
-
-            run_send_mainnet(
-                rpc_url,
-                endpoints,
-                fanout,
-                lookahead_slots,
-                prefer_forwards,
-                raw_tx_path,
-                keypair,
-                program_id,
-                count,
-                tx_size,
-                priority_fee,
-                compute_unit_limit,
-                concurrency,
-            )
-            .await
+            run_send_mainnet(args).await
         }
 
         Command::Relay {
@@ -474,42 +446,29 @@ async fn run_probe_mainnet(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_send_mainnet(
-    rpc_url: String,
-    endpoints: usize,
-    fanout: usize,
-    lookahead_slots: u64,
-    prefer_forwards: bool,
-    raw_tx_path: Option<PathBuf>,
-    keypair: Option<PathBuf>,
-    program_id: Option<String>,
-    count: usize,
-    tx_size: usize,
-    priority_fee: Option<u64>,
-    compute_unit_limit: u32,
-    concurrency: usize,
-) -> Result<()> {
-    let rpc = Arc::new(RpcControlClient::new(rpc_url)?);
+async fn run_send_mainnet(args: SendMainnetArgs) -> Result<()> {
+    let rpc = Arc::new(RpcControlClient::new(args.rpc_url)?);
     let cluster_nodes = rpc.fetch_cluster_nodes().await?;
     let initial_snapshot = rpc
-        .refresh_snapshot(&cluster_nodes, lookahead_slots)
+        .refresh_snapshot(&cluster_nodes, args.lookahead_slots)
         .await?;
 
-    let (txs, sample_sigs): (Vec<Bytes>, Vec<String>) = if let Some(path) = raw_tx_path {
+    let (txs, sample_sigs): (Vec<Bytes>, Vec<String>) = if let Some(path) = args.raw_tx_path {
         let loaded = load_raw_txs_from_path(&path)
             .with_context(|| format!("load pre-signed transactions from {}", path.display()))?;
         (loaded, Vec::new())
     } else {
-        let kp_path = keypair
+        let kp_path = args
+            .keypair
             .context("provide either --raw-tx-path or --keypair + --program-id")?;
-        let prog_str = program_id
+        let prog_str = args
+            .program_id
             .context("--program-id is required when building txv1 transactions with --keypair")?;
         let signer = load_solana_keypair(&kp_path)?;
         let prog = decode_bs58_32(&prog_str)?;
         let cfg = TxV1Config {
-            priority_fee_micro_lamports: priority_fee,
-            compute_unit_limit: Some(compute_unit_limit),
+            priority_fee_micro_lamports: args.priority_fee,
+            compute_unit_limit: Some(args.compute_unit_limit),
             ..TxV1Config::default()
         };
         let nonce_start = std::time::SystemTime::now()
@@ -520,10 +479,9 @@ async fn run_send_mainnet(
             &signer,
             initial_snapshot.recent_blockhash,
             prog,
-            &[],
             cfg,
-            count,
-            tx_size,
+            args.count,
+            args.tx_size,
             nonce_start,
         )?;
         let mut sigs = Vec::new();
@@ -543,11 +501,11 @@ async fn run_send_mainnet(
     }
 
     let pool = JetQuicPool::new(QuicPoolConfig {
-        num_endpoints: endpoints.max(1),
+        num_endpoints: args.endpoints.max(1),
         ..QuicPoolConfig::default()
     })?;
 
-    let initial_targets = initial_snapshot.target_addrs(fanout.max(1), prefer_forwards);
+    let initial_targets = initial_snapshot.target_addrs(args.fanout.max(1), args.prefer_forwards);
     if initial_targets.is_empty() {
         bail!("no upcoming mainnet leaders resolved with a QUIC TPU address");
     }
@@ -568,9 +526,9 @@ async fn run_send_mainnet(
         topology.clone(),
         cluster_nodes,
         ControlPlaneConfig {
-            lookahead_slots,
-            prewarm_fanout: fanout.max(1) + 2,
-            prefer_forwards,
+            lookahead_slots: args.lookahead_slots,
+            prewarm_fanout: args.fanout.max(1) + 2,
+            prefer_forwards: args.prefer_forwards,
             endpoints_per_peer: pool.num_endpoints(),
         },
         shutdown_rx,
@@ -578,15 +536,15 @@ async fn run_send_mainnet(
 
     // Wait-free, RPC-free, confirmation-free, lock-free send hotpath.
     pool.reset_udp_stats();
-    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let sem = Arc::new(Semaphore::new(args.concurrency.max(1)));
     let start = Instant::now();
-    let mut handles = Vec::with_capacity(txs.len() * fanout.max(1));
+    let mut handles = Vec::with_capacity(txs.len() * args.fanout.max(1));
 
     let total_txs = txs.len();
     for tx in txs {
         // Wait-free ArcSwap snapshot load (ZERO RPC, ZERO locks).
         let snap = topology.load();
-        let targets = snap.target_addrs(fanout.max(1), prefer_forwards);
+        let targets = snap.target_addrs(args.fanout.max(1), args.prefer_forwards);
         for peer in targets {
             let permit = sem.clone().acquire_owned().await?;
             let p = pool.clone();

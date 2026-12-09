@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use sol_quic_jet::filter::{
     COMPUTE_BUDGET_PROGRAM_ID_STR, DEFAULT_DEDUP_MAX_ENTRIES, DEFAULT_DEDUP_TTL,
-    IQLABS_PROGRAM_ID_STR, write_short_u16,
+    IQLABS_PROGRAM_ID_STR, POST_CHUNK_DISCRIMINATOR, write_short_u16,
 };
 use sol_quic_jet::relay::{
     RelayConfig, RelayModeConfig, RelayServer, StageConfig, encode_binary_bundle,
@@ -23,7 +23,6 @@ use sol_quic_jet::txv1::{
 
 const SYSTEM_PROGRAM_STR: &str = "11111111111111111111111111111111";
 const MEMO_PROGRAM_STR: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
-const POST_CHUNK_DISCRIMINATOR: [u8; 8] = [209, 8, 101, 123, 165, 205, 108, 54];
 
 fn localhost_ephemeral() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)

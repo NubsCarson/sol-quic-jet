@@ -210,7 +210,6 @@ pub async fn run_local_benchmark(cfg: BenchConfig) -> Result<QuicBenchReport> {
         &payer,
         [0x33; 32],
         [0x77; 32],
-        &[],
         TxV1Config::default(),
         cfg.count,
         cfg.tx_size,

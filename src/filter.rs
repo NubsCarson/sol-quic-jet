@@ -3,13 +3,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::txv1::{
-    CONFIG_BIT_PRIORITY_FEE, MAX_ACCOUNTS, MAX_INSTRUCTIONS, MAX_TX_V1_SIZE, Pubkey, SIGNATURE_LEN,
-    TxV1Error, V1_VERSION_BYTE, decode_bs58_32,
+    Ed25519VerifyError, MAX_TX_V1_SIZE, ParsedInstruction, ParsedTxV1, Pubkey, SIGNATURE_LEN,
+    TxV1Error, V1_VERSION_BYTE, decode_bs58_32, verify_ed25519_signatures,
 };
 
 /// Official IQLabs Code-In on-chain program ID.
@@ -188,14 +187,6 @@ impl RecentSigDedup {
         }
     }
 
-    pub fn ttl(&self) -> Duration {
-        self.ttl
-    }
-
-    pub fn max_entries(&self) -> usize {
-        self.max_entries
-    }
-
     /// Returns `true` if `sig` was already seen within `ttl` (caller should skip),
     /// or `false` if fresh (recorded now).
     pub fn check_and_insert(&self, sig: [u8; SIGNATURE_LEN]) -> bool {
@@ -299,7 +290,6 @@ impl RecentSigDedup {
 /// one instruction targeting a required IQLabs program. Explicitly rejects v0 ALT transactions.
 #[derive(Debug, Clone)]
 pub struct TxAllowlistFilter {
-    iqlabs_program_id: Pubkey,
     required_programs: Vec<(Pubkey, String)>,
     optional_programs: Vec<(Pubkey, String)>,
 }
@@ -321,7 +311,6 @@ impl TxAllowlistFilter {
             .expect("hardcoded ComputeBudget program ID must be valid 32-byte base58");
 
         Self {
-            iqlabs_program_id: iqlabs,
             required_programs: vec![(iqlabs, IQLABS_PROGRAM_ID_STR.to_string())],
             optional_programs: vec![(compute_budget, COMPUTE_BUDGET_PROGRAM_ID_STR.to_string())],
         }
@@ -402,357 +391,69 @@ impl TxAllowlistFilter {
         Ok(validated)
     }
 
-    /// Validate SIMD-0296 / SIMD-0385 `txv1` format matching `src/txv1.rs` and
-    /// `@iqlabs-official/solana-sdk/dist/sdk/writer/v1_tx.js`.
+    /// Validate SIMD-0296 / SIMD-0385 `txv1` format by reusing `ParsedTxV1::parse`.
     fn validate_v1(&self, raw: &[u8]) -> Result<ValidatedTx, FilterRejection> {
-        // Minimum fixed prefix: 4 header + 4 config_mask + 32 blockhash + 2 counts = 42 bytes.
-        if raw.len() < 42 {
-            return Err(FilterRejection::malformed("txv1 truncated header"));
-        }
-
-        let num_required_signatures = raw[1];
-        let num_readonly_signed_accounts = raw[2];
-        let num_readonly_unsigned_accounts = raw[3];
-
-        if num_required_signatures == 0 {
-            return Err(FilterRejection::malformed("txv1 zero required signatures"));
-        }
-
-        let config_mask = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        let fee_bits = config_mask & CONFIG_BIT_PRIORITY_FEE;
-        if fee_bits != 0 && fee_bits != CONFIG_BIT_PRIORITY_FEE {
-            return Err(FilterRejection::malformed(
-                "txv1 invalid priority fee config mask bits",
-            ));
-        }
-        if (config_mask & !0x1f) != 0 {
-            return Err(FilterRejection::malformed("txv1 unknown config mask bits"));
-        }
-
-        let num_instructions = raw[40] as usize;
-        let num_accounts = raw[41] as usize;
-
-        if num_accounts > MAX_ACCOUNTS {
-            return Err(FilterRejection::malformed(
-                "txv1 account count exceeds 64",
-            ));
-        }
-        if num_instructions > MAX_INSTRUCTIONS {
-            return Err(FilterRejection::malformed(
-                "txv1 instruction count exceeds 64",
-            ));
-        }
-        let num_sigs = num_required_signatures as usize;
-        if num_sigs > num_accounts {
-            return Err(FilterRejection::malformed(
-                "txv1 required signatures exceed account count",
-            ));
-        }
-        if num_readonly_signed_accounts >= num_required_signatures {
-            return Err(FilterRejection::malformed(
-                "txv1 fee payer must be a writable signer",
-            ));
-        }
-        if (num_readonly_unsigned_accounts as usize) > (num_accounts - num_sigs) {
-            return Err(FilterRejection::malformed(
-                "txv1 readonly unsigned accounts exceed unsigned account count",
-            ));
-        }
-
-        let mut offset = 42usize;
-        let accounts_bytes_len = num_accounts
-            .checked_mul(32)
-            .ok_or_else(|| FilterRejection::malformed("txv1 account length overflow"))?;
-        let accounts_end = offset
-            .checked_add(accounts_bytes_len)
-            .ok_or_else(|| FilterRejection::malformed("txv1 account offset overflow"))?;
-        if accounts_end > raw.len() {
-            return Err(FilterRejection::malformed("txv1 truncated account keys"));
-        }
-        let accounts_slice = &raw[offset..accounts_end];
-        offset = accounts_end;
-
-        let config_bytes_len = (config_mask.count_ones() as usize) * 4;
-        let config_end = offset
-            .checked_add(config_bytes_len)
-            .ok_or_else(|| FilterRejection::malformed("txv1 config offset overflow"))?;
-        if config_end > raw.len() {
-            return Err(FilterRejection::malformed("txv1 truncated config values"));
-        }
-        offset = config_end;
-
-        let ix_headers_len = num_instructions
-            .checked_mul(4)
-            .ok_or_else(|| FilterRejection::malformed("txv1 instruction header overflow"))?;
-        let ix_headers_end = offset
-            .checked_add(ix_headers_len)
-            .ok_or_else(|| FilterRejection::malformed("txv1 instruction header offset overflow"))?;
-        if ix_headers_end > raw.len() {
-            return Err(FilterRejection::malformed(
-                "txv1 truncated instruction headers",
-            ));
-        }
-        let ix_headers = &raw[offset..ix_headers_end];
-        offset = ix_headers_end;
-
-        let mut program_indices = Vec::with_capacity(num_instructions);
-        let mut ix_views: Vec<(usize, &[u8], &[u8])> = Vec::with_capacity(num_instructions);
-        for i in 0..num_instructions {
-            let h = &ix_headers[i * 4..(i + 1) * 4];
-            let prog_idx = h[0] as usize;
-            let acct_count = h[1] as usize;
-            let data_len = u16::from_le_bytes([h[2], h[3]]) as usize;
-
-            if prog_idx >= num_accounts {
-                return Err(FilterRejection::malformed(
-                    "txv1 instruction program_id_index out of bounds",
-                ));
-            }
-            let payload_len = acct_count
-                .checked_add(data_len)
-                .ok_or_else(|| FilterRejection::malformed("txv1 instruction payload overflow"))?;
-            let payload_end = offset
-                .checked_add(payload_len)
-                .ok_or_else(|| FilterRejection::malformed("txv1 payload offset overflow"))?;
-            if payload_end > raw.len() {
-                return Err(FilterRejection::malformed(
-                    "txv1 truncated instruction payload",
-                ));
-            }
-            let ix_accts = &raw[offset..offset + acct_count];
-            for &a_idx in ix_accts {
-                if (a_idx as usize) >= num_accounts {
-                    return Err(FilterRejection::malformed(
-                        "txv1 instruction account index out of bounds",
-                    ));
-                }
-            }
-            let ix_data = &raw[offset + acct_count..payload_end];
-            offset = payload_end;
-            program_indices.push(prog_idx);
-            ix_views.push((prog_idx, ix_accts, ix_data));
-        }
-
-        let sigs_len = num_sigs
-            .checked_mul(SIGNATURE_LEN)
-            .ok_or_else(|| FilterRejection::malformed("txv1 signature section overflow"))?;
-        let expected_total = offset
-            .checked_add(sigs_len)
-            .ok_or_else(|| FilterRejection::malformed("txv1 total length overflow"))?;
-        if expected_total != raw.len() {
-            return Err(FilterRejection::malformed(
-                "txv1 trailing or missing signature bytes",
-            ));
-        }
-
-        let iqlabs_instructions =
-            self.check_program_allowlist(accounts_slice, &program_indices)?;
-
-        let message_bytes = &raw[..offset];
-        let signatures_slice = &raw[offset..];
-        verify_ed25519_signatures(accounts_slice, signatures_slice, num_sigs, message_bytes)?;
-
-        let tx_sig: [u8; SIGNATURE_LEN] = signatures_slice[..SIGNATURE_LEN]
-            .try_into()
-            .map_err(|_| FilterRejection::malformed("txv1 primary signature slice error"))?;
-        let tx_sig_bs58 = bs58::encode(tx_sig).into_string();
-        let fee_payer_bs58 = bs58::encode(&accounts_slice[..32]).into_string();
-        let post_chunk_meta =
-            self.extract_post_chunk_meta(accounts_slice, num_sigs, &ix_views);
-
-        Ok(ValidatedTx {
-            format: TxFormat::V1,
-            num_signatures: num_sigs,
-            num_accounts,
-            num_instructions,
-            iqlabs_instructions,
-            tx_sig,
-            tx_sig_bs58,
-            fee_payer_bs58,
-            post_chunk_meta,
-        })
+        let parsed = ParsedTxV1::parse(raw).map_err(|err| match err {
+            TxV1Error::ParseError(msg) => FilterRejection::malformed(msg),
+            other => FilterRejection::malformed(other.to_string()),
+        })?;
+        self.finalize_validated_tx(
+            TxFormat::V1,
+            ParsedTxParts {
+                num_sigs: parsed.num_required_signatures as usize,
+                num_accounts: parsed.num_accounts as usize,
+                accounts: parsed.accounts,
+                signatures: parsed.signatures,
+                message: parsed.message,
+                instructions: parsed.instructions,
+            },
+        )
     }
 
     /// Parse legacy Solana wire format and explicitly reject v0 (`0x80`) ALT transactions.
     fn validate_legacy_or_reject_v0(&self, raw: &[u8]) -> Result<ValidatedTx, FilterRejection> {
-        let mut offset = 0usize;
-        let sig_count = read_short_u16(raw, &mut offset)
-            .ok_or_else(|| FilterRejection::malformed("invalid compact-u16 signature count"))?;
-        if sig_count == 0 {
-            return Err(FilterRejection::malformed(
-                "transaction requires at least 1 signature",
-            ));
-        }
+        let parsed = parse_legacy_tx(raw)?;
+        self.finalize_validated_tx(TxFormat::Legacy, parsed)
+    }
 
-        let sigs_start = offset;
-        let sigs_bytes = sig_count
-            .checked_mul(SIGNATURE_LEN)
-            .ok_or_else(|| FilterRejection::malformed("signature byte count overflow"))?;
-        let msg_start = offset
-            .checked_add(sigs_bytes)
-            .ok_or_else(|| FilterRejection::malformed("signature offset overflow"))?;
-        if msg_start >= raw.len() {
-            return Err(FilterRejection::malformed(
-                "truncated signature section or missing message",
-            ));
-        }
-        let signatures_slice = &raw[sigs_start..msg_start];
-        let message_bytes = &raw[msg_start..];
-        offset = msg_start;
-
-        let msg_prefix = raw[offset];
-        if msg_prefix == V0_MESSAGE_PREFIX {
-            return Err(FilterRejection::v0_alt_unsupported());
-        }
-        if msg_prefix > V0_MESSAGE_PREFIX {
-            return Err(FilterRejection::malformed(format!(
-                "unsupported versioned message prefix 0x{msg_prefix:02x}"
-            )));
-        }
-
-        // Standard Solana legacy wire packet cap is 1,232 bytes.
-        if raw.len() > MAX_LEGACY_TX_SIZE {
-            return Err(FilterRejection::oversized(raw.len(), MAX_LEGACY_TX_SIZE));
-        }
-
-        // Legacy MessageHeader (3 bytes):
-        // [num_required_signatures, num_readonly_signed_accounts, num_readonly_unsigned_accounts]
-        if offset + 3 > raw.len() {
-            return Err(FilterRejection::malformed("truncated legacy message header"));
-        }
-        let num_required_signatures = raw[offset];
-        let num_readonly_signed_accounts = raw[offset + 1];
-        let num_readonly_unsigned_accounts = raw[offset + 2];
-        offset += 3;
-
-        if num_required_signatures as usize != sig_count {
-            return Err(FilterRejection::malformed(format!(
-                "signature count mismatch: header requires {num_required_signatures}, wire carries {sig_count}"
-            )));
-        }
-        if num_readonly_signed_accounts >= num_required_signatures {
-            return Err(FilterRejection::malformed(
-                "legacy fee payer must be a writable signer",
-            ));
-        }
-
-        // Static account keys: compact-u16 count followed by count * 32 bytes.
-        let num_accounts = read_short_u16(raw, &mut offset)
-            .ok_or_else(|| FilterRejection::malformed("invalid compact-u16 account count"))?;
-        if num_accounts < sig_count {
-            return Err(FilterRejection::malformed(
-                "legacy account count is smaller than required signatures",
-            ));
-        }
-        if (num_readonly_unsigned_accounts as usize) > (num_accounts - sig_count) {
-            return Err(FilterRejection::malformed(
-                "legacy readonly unsigned accounts exceed unsigned account count",
-            ));
-        }
-        let accounts_bytes_len = num_accounts
-            .checked_mul(32)
-            .ok_or_else(|| FilterRejection::malformed("legacy account length overflow"))?;
-        let accounts_end = offset
-            .checked_add(accounts_bytes_len)
-            .ok_or_else(|| FilterRejection::malformed("legacy account offset overflow"))?;
-        if accounts_end > raw.len() {
-            return Err(FilterRejection::malformed("legacy truncated account keys"));
-        }
-        let accounts_slice = &raw[offset..accounts_end];
-        offset = accounts_end;
-
-        // Recent blockhash (32 bytes).
-        let bh_end = offset
-            .checked_add(32)
-            .ok_or_else(|| FilterRejection::malformed("legacy blockhash offset overflow"))?;
-        if bh_end > raw.len() {
-            return Err(FilterRejection::malformed("legacy truncated blockhash"));
-        }
-        offset = bh_end;
-
-        // Compiled instructions: compact-u16 count.
-        let num_instructions = read_short_u16(raw, &mut offset)
-            .ok_or_else(|| FilterRejection::malformed("invalid compact-u16 instruction count"))?;
-        let mut program_indices = Vec::with_capacity(num_instructions.min(64));
-        let mut ix_views: Vec<(usize, &[u8], &[u8])> = Vec::with_capacity(num_instructions.min(64));
-
-        for _ in 0..num_instructions {
-            if offset >= raw.len() {
-                return Err(FilterRejection::malformed(
-                    "legacy truncated instruction program_id_index",
-                ));
-            }
-            let prog_idx = raw[offset] as usize;
-            offset += 1;
-            if prog_idx >= num_accounts {
-                return Err(FilterRejection::malformed(
-                    "legacy instruction program_id_index out of bounds",
-                ));
-            }
-
-            let ix_acct_len = read_short_u16(raw, &mut offset).ok_or_else(|| {
-                FilterRejection::malformed("legacy invalid compact-u16 instruction accounts len")
-            })?;
-            let ix_acct_end = offset
-                .checked_add(ix_acct_len)
-                .ok_or_else(|| FilterRejection::malformed("legacy ix accounts offset overflow"))?;
-            if ix_acct_end > raw.len() {
-                return Err(FilterRejection::malformed(
-                    "legacy truncated instruction account indices",
-                ));
-            }
-            let ix_accts = &raw[offset..ix_acct_end];
-            for &a_idx in ix_accts {
-                if (a_idx as usize) >= num_accounts {
-                    return Err(FilterRejection::malformed(
-                        "legacy instruction account index out of bounds",
-                    ));
-                }
-            }
-            offset = ix_acct_end;
-
-            let ix_data_len = read_short_u16(raw, &mut offset).ok_or_else(|| {
-                FilterRejection::malformed("legacy invalid compact-u16 instruction data len")
-            })?;
-            let ix_data_end = offset
-                .checked_add(ix_data_len)
-                .ok_or_else(|| FilterRejection::malformed("legacy ix data offset overflow"))?;
-            if ix_data_end > raw.len() {
-                return Err(FilterRejection::malformed(
-                    "legacy truncated instruction data",
-                ));
-            }
-            let ix_data = &raw[offset..ix_data_end];
-            offset = ix_data_end;
-
-            program_indices.push(prog_idx);
-            ix_views.push((prog_idx, ix_accts, ix_data));
-        }
-
-        if offset != raw.len() {
-            return Err(FilterRejection::malformed(
-                "legacy transaction has trailing unparsed bytes",
-            ));
-        }
-
+    fn finalize_validated_tx(
+        &self,
+        format: TxFormat,
+        parsed: ParsedTxParts<'_>,
+    ) -> Result<ValidatedTx, FilterRejection> {
         let iqlabs_instructions =
-            self.check_program_allowlist(accounts_slice, &program_indices)?;
+            self.check_program_allowlist(parsed.accounts, &parsed.instructions)?;
+        verify_ed25519_signatures(
+            parsed.accounts,
+            parsed.signatures,
+            parsed.num_sigs,
+            parsed.message,
+        )
+        .map_err(|err| match err {
+            Ed25519VerifyError::InvalidPubkey(s) => FilterRejection::invalid_signature(format!(
+                "signer {s} public key is not valid Ed25519"
+            )),
+            Ed25519VerifyError::InvalidSignature(s) => FilterRejection::invalid_signature(format!(
+                "Ed25519 signature {s} verification failed"
+            )),
+            Ed25519VerifyError::BadSlice => {
+                FilterRejection::malformed("invalid signer pubkey or signature slice")
+            }
+        })?;
 
-        verify_ed25519_signatures(accounts_slice, signatures_slice, sig_count, message_bytes)?;
-
-        let tx_sig: [u8; SIGNATURE_LEN] = signatures_slice[..SIGNATURE_LEN]
+        let tx_sig: [u8; SIGNATURE_LEN] = parsed.signatures[..SIGNATURE_LEN]
             .try_into()
-            .map_err(|_| FilterRejection::malformed("legacy primary signature slice error"))?;
+            .map_err(|_| FilterRejection::malformed("primary signature slice error"))?;
         let tx_sig_bs58 = bs58::encode(tx_sig).into_string();
-        let fee_payer_bs58 = bs58::encode(&accounts_slice[..32]).into_string();
+        let fee_payer_bs58 = bs58::encode(&parsed.accounts[..32]).into_string();
         let post_chunk_meta =
-            self.extract_post_chunk_meta(accounts_slice, sig_count, &ix_views);
+            self.extract_post_chunk_meta(parsed.accounts, parsed.num_sigs, &parsed.instructions);
 
         Ok(ValidatedTx {
-            format: TxFormat::Legacy,
-            num_signatures: sig_count,
-            num_accounts,
-            num_instructions,
+            format,
+            num_signatures: parsed.num_sigs,
+            num_accounts: parsed.num_accounts,
+            num_instructions: parsed.instructions.len(),
             iqlabs_instructions,
             tx_sig,
             tx_sig_bs58,
@@ -765,38 +466,39 @@ impl TxAllowlistFilter {
         &self,
         accounts_slice: &[u8],
         num_sigs: usize,
-        ix_views: &[(usize, &[u8], &[u8])],
+        instructions: &[ParsedInstruction<'_>],
     ) -> Option<PostChunkMeta> {
         let mut found: Option<PostChunkMeta> = None;
-        for &(prog_idx, ix_accts, ix_data) in ix_views {
-            let p_start = prog_idx * 32;
-            if &accounts_slice[p_start..p_start + 32] != self.iqlabs_program_id.as_slice() {
+        for ix in instructions {
+            let p_start = ix.program_idx * 32;
+            let prog: Pubkey = accounts_slice[p_start..p_start + 32].try_into().ok()?;
+            if !self.is_required(&prog) {
                 continue;
             }
-            if ix_data.len() < 18 || ix_data[..8] != POST_CHUNK_DISCRIMINATOR {
+            if ix.data.len() < 18 || ix.data[..8] != POST_CHUNK_DISCRIMINATOR {
                 continue;
             }
-            if ix_accts.len() < 2 {
+            if ix.accounts.len() < 2 {
                 return None;
             }
-            let user_idx = ix_accts[0] as usize;
-            let session_idx = ix_accts[1] as usize;
+            let user_idx = ix.accounts[0] as usize;
+            let session_idx = ix.accounts[1] as usize;
             if user_idx >= num_sigs {
                 return None;
             }
 
-            let index = u32::from_le_bytes([ix_data[8], ix_data[9], ix_data[10], ix_data[11]]);
+            let index = u32::from_le_bytes([ix.data[8], ix.data[9], ix.data[10], ix.data[11]]);
             let chunk_len =
-                u32::from_le_bytes([ix_data[12], ix_data[13], ix_data[14], ix_data[15]]) as usize;
+                u32::from_le_bytes([ix.data[12], ix.data[13], ix.data[14], ix.data[15]]) as usize;
             let expected_len = 16usize.checked_add(chunk_len)?.checked_add(2)?;
-            if expected_len != ix_data.len() {
+            if expected_len != ix.data.len() {
                 return None;
             }
-            if std::str::from_utf8(&ix_data[16..16 + chunk_len]).is_err() {
+            if std::str::from_utf8(&ix.data[16..16 + chunk_len]).is_err() {
                 return None;
             }
-            let method = ix_data[16 + chunk_len];
-            let decode_break = ix_data[17 + chunk_len];
+            let method = ix.data[16 + chunk_len];
+            let decode_break = ix.data[17 + chunk_len];
 
             let user_bs58 =
                 bs58::encode(&accounts_slice[user_idx * 32..(user_idx + 1) * 32]).into_string();
@@ -822,11 +524,11 @@ impl TxAllowlistFilter {
     fn check_program_allowlist(
         &self,
         accounts_slice: &[u8],
-        program_indices: &[usize],
+        instructions: &[ParsedInstruction<'_>],
     ) -> Result<usize, FilterRejection> {
         let mut iqlabs_count = 0usize;
-        for &prog_idx in program_indices {
-            let start = prog_idx * 32;
+        for ix in instructions {
+            let start = ix.program_idx * 32;
             let pk: Pubkey = accounts_slice[start..start + 32]
                 .try_into()
                 .map_err(|_| FilterRejection::malformed("invalid account key slice"))?;
@@ -845,28 +547,184 @@ impl TxAllowlistFilter {
     }
 }
 
-fn verify_ed25519_signatures(
-    accounts_slice: &[u8],
-    signatures_slice: &[u8],
+struct ParsedTxParts<'a> {
     num_sigs: usize,
-    message_bytes: &[u8],
-) -> Result<(), FilterRejection> {
-    for s in 0..num_sigs {
-        let pk_bytes: [u8; 32] = accounts_slice[s * 32..(s + 1) * 32]
-            .try_into()
-            .map_err(|_| FilterRejection::malformed("invalid signer pubkey slice"))?;
-        let sig_bytes: [u8; 64] = signatures_slice[s * 64..(s + 1) * 64]
-            .try_into()
-            .map_err(|_| FilterRejection::malformed("invalid signature slice"))?;
-        let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
-            FilterRejection::invalid_signature(format!("signer {s} public key is not valid Ed25519"))
-        })?;
-        let sig = Signature::from_bytes(&sig_bytes);
-        vk.verify(message_bytes, &sig).map_err(|_| {
-            FilterRejection::invalid_signature(format!("Ed25519 signature {s} verification failed"))
-        })?;
+    num_accounts: usize,
+    accounts: &'a [u8],
+    signatures: &'a [u8],
+    message: &'a [u8],
+    instructions: Vec<ParsedInstruction<'a>>,
+}
+
+fn parse_legacy_tx(raw: &[u8]) -> Result<ParsedTxParts<'_>, FilterRejection> {
+    let mut offset = 0usize;
+    let sig_count = read_short_u16(raw, &mut offset)
+        .ok_or_else(|| FilterRejection::malformed("invalid compact-u16 signature count"))?;
+    if sig_count == 0 {
+        return Err(FilterRejection::malformed(
+            "transaction requires at least 1 signature",
+        ));
     }
-    Ok(())
+
+    let sigs_start = offset;
+    let sigs_bytes = sig_count
+        .checked_mul(SIGNATURE_LEN)
+        .ok_or_else(|| FilterRejection::malformed("signature byte count overflow"))?;
+    let msg_start = offset
+        .checked_add(sigs_bytes)
+        .ok_or_else(|| FilterRejection::malformed("signature offset overflow"))?;
+    if msg_start >= raw.len() {
+        return Err(FilterRejection::malformed(
+            "truncated signature section or missing message",
+        ));
+    }
+    let signatures = &raw[sigs_start..msg_start];
+    let message = &raw[msg_start..];
+    offset = msg_start;
+
+    let msg_prefix = raw[offset];
+    if msg_prefix == V0_MESSAGE_PREFIX {
+        return Err(FilterRejection::v0_alt_unsupported());
+    }
+    if msg_prefix > V0_MESSAGE_PREFIX {
+        return Err(FilterRejection::malformed(format!(
+            "unsupported versioned message prefix 0x{msg_prefix:02x}"
+        )));
+    }
+
+    // Standard Solana legacy wire packet cap is 1,232 bytes.
+    if raw.len() > MAX_LEGACY_TX_SIZE {
+        return Err(FilterRejection::oversized(raw.len(), MAX_LEGACY_TX_SIZE));
+    }
+
+    // Legacy MessageHeader (3 bytes):
+    // [num_required_signatures, num_readonly_signed_accounts, num_readonly_unsigned_accounts]
+    if offset + 3 > raw.len() {
+        return Err(FilterRejection::malformed("truncated legacy message header"));
+    }
+    let num_required_signatures = raw[offset];
+    let num_readonly_signed_accounts = raw[offset + 1];
+    let num_readonly_unsigned_accounts = raw[offset + 2];
+    offset += 3;
+
+    if num_required_signatures as usize != sig_count {
+        return Err(FilterRejection::malformed(format!(
+            "signature count mismatch: header requires {num_required_signatures}, wire carries {sig_count}"
+        )));
+    }
+    if num_readonly_signed_accounts >= num_required_signatures {
+        return Err(FilterRejection::malformed(
+            "legacy fee payer must be a writable signer",
+        ));
+    }
+
+    // Static account keys: compact-u16 count followed by count * 32 bytes.
+    let num_accounts = read_short_u16(raw, &mut offset)
+        .ok_or_else(|| FilterRejection::malformed("invalid compact-u16 account count"))?;
+    if num_accounts < sig_count {
+        return Err(FilterRejection::malformed(
+            "legacy account count is smaller than required signatures",
+        ));
+    }
+    if (num_readonly_unsigned_accounts as usize) > (num_accounts - sig_count) {
+        return Err(FilterRejection::malformed(
+            "legacy readonly unsigned accounts exceed unsigned account count",
+        ));
+    }
+    let accounts_end = num_accounts
+        .checked_mul(32)
+        .and_then(|n| offset.checked_add(n))
+        .ok_or_else(|| FilterRejection::malformed("legacy account offset overflow"))?;
+    if accounts_end > raw.len() {
+        return Err(FilterRejection::malformed("legacy truncated account keys"));
+    }
+    let accounts = &raw[offset..accounts_end];
+    offset = accounts_end;
+
+    // Recent blockhash (32 bytes).
+    let bh_end = offset
+        .checked_add(32)
+        .ok_or_else(|| FilterRejection::malformed("legacy blockhash offset overflow"))?;
+    if bh_end > raw.len() {
+        return Err(FilterRejection::malformed("legacy truncated blockhash"));
+    }
+    offset = bh_end;
+
+    // Compiled instructions: compact-u16 count.
+    let num_instructions = read_short_u16(raw, &mut offset)
+        .ok_or_else(|| FilterRejection::malformed("invalid compact-u16 instruction count"))?;
+    let mut instructions = Vec::with_capacity(num_instructions.min(64));
+
+    for _ in 0..num_instructions {
+        if offset >= raw.len() {
+            return Err(FilterRejection::malformed(
+                "legacy truncated instruction program_id_index",
+            ));
+        }
+        let program_idx = raw[offset] as usize;
+        offset += 1;
+        if program_idx >= num_accounts {
+            return Err(FilterRejection::malformed(
+                "legacy instruction program_id_index out of bounds",
+            ));
+        }
+
+        let ix_acct_len = read_short_u16(raw, &mut offset).ok_or_else(|| {
+            FilterRejection::malformed("legacy invalid compact-u16 instruction accounts len")
+        })?;
+        let ix_acct_end = offset
+            .checked_add(ix_acct_len)
+            .ok_or_else(|| FilterRejection::malformed("legacy ix accounts offset overflow"))?;
+        if ix_acct_end > raw.len() {
+            return Err(FilterRejection::malformed(
+                "legacy truncated instruction account indices",
+            ));
+        }
+        let ix_accts = &raw[offset..ix_acct_end];
+        for &a_idx in ix_accts {
+            if (a_idx as usize) >= num_accounts {
+                return Err(FilterRejection::malformed(
+                    "legacy instruction account index out of bounds",
+                ));
+            }
+        }
+        offset = ix_acct_end;
+
+        let ix_data_len = read_short_u16(raw, &mut offset).ok_or_else(|| {
+            FilterRejection::malformed("legacy invalid compact-u16 instruction data len")
+        })?;
+        let ix_data_end = offset
+            .checked_add(ix_data_len)
+            .ok_or_else(|| FilterRejection::malformed("legacy ix data offset overflow"))?;
+        if ix_data_end > raw.len() {
+            return Err(FilterRejection::malformed(
+                "legacy truncated instruction data",
+            ));
+        }
+        let ix_data = &raw[offset..ix_data_end];
+        offset = ix_data_end;
+
+        instructions.push(ParsedInstruction {
+            program_idx,
+            accounts: ix_accts,
+            data: ix_data,
+        });
+    }
+
+    if offset != raw.len() {
+        return Err(FilterRejection::malformed(
+            "legacy transaction has trailing unparsed bytes",
+        ));
+    }
+
+    Ok(ParsedTxParts {
+        num_sigs: sig_count,
+        num_accounts,
+        accounts,
+        signatures,
+        message,
+        instructions,
+    })
 }
 
 /// Strictly decode a canonical Solana `short_u16` (compact-u16) length prefix.
@@ -912,55 +770,19 @@ pub fn write_short_u16(out: &mut Vec<u8>, mut val: u16) {
 /// Verify structure and Ed25519 signatures of a legacy Solana wire transaction.
 /// Used by `MockTpuValidator` so local mock leaders validate both `txv1` and `legacy` txs.
 pub fn verify_legacy_tx_signatures(raw: &[u8]) -> Result<(), TxV1Error> {
-    if raw.is_empty() || raw.len() > MAX_LEGACY_TX_SIZE {
-        return Err(TxV1Error::ParseError("invalid legacy transaction length"));
-    }
-    let mut offset = 0usize;
-    let sig_count =
-        read_short_u16(raw, &mut offset).ok_or(TxV1Error::ParseError("bad short_u16 sig count"))?;
-    if sig_count == 0 {
-        return Err(TxV1Error::ParseError("zero signatures"));
-    }
-    let sigs_end = offset
-        .checked_add(sig_count.saturating_mul(SIGNATURE_LEN))
-        .ok_or(TxV1Error::ParseError("sig offset overflow"))?;
-    if sigs_end >= raw.len() {
-        return Err(TxV1Error::ParseError("truncated signatures"));
-    }
-    let signatures = &raw[offset..sigs_end];
-    let message = &raw[sigs_end..];
-    if message.len() < 3 || message[0] >= 0x80 || message[0] as usize != sig_count {
-        return Err(TxV1Error::ParseError("invalid legacy message header"));
-    }
-
-    let mut msg_off = 3usize;
-    let num_accounts = read_short_u16(message, &mut msg_off)
-        .ok_or(TxV1Error::ParseError("bad legacy account count"))?;
-    if num_accounts < sig_count {
-        return Err(TxV1Error::ParseError("more signers than accounts"));
-    }
-    let accts_end = msg_off
-        .checked_add(num_accounts.saturating_mul(32))
-        .ok_or(TxV1Error::ParseError("account offset overflow"))?;
-    if accts_end + 32 > message.len() {
-        return Err(TxV1Error::ParseError("truncated legacy accounts/blockhash"));
-    }
-    let accounts = &message[msg_off..accts_end];
-
-    for s in 0..sig_count {
-        let pk_bytes: [u8; 32] = accounts[s * 32..(s + 1) * 32]
-            .try_into()
-            .map_err(|_| TxV1Error::ParseError("bad pubkey slice"))?;
-        let sig_bytes: [u8; 64] = signatures[s * 64..(s + 1) * 64]
-            .try_into()
-            .map_err(|_| TxV1Error::ParseError("bad signature slice"))?;
-        let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| TxV1Error::InvalidSignature)?;
-        let sig = Signature::from_bytes(&sig_bytes);
-        vk.verify(message, &sig)
-            .map_err(|_| TxV1Error::InvalidSignature)?;
-    }
-
-    Ok(())
+    let parsed = parse_legacy_tx(raw).map_err(|_| TxV1Error::ParseError("invalid legacy tx"))?;
+    verify_ed25519_signatures(
+        parsed.accounts,
+        parsed.signatures,
+        parsed.num_sigs,
+        parsed.message,
+    )
+    .map_err(|err| match err {
+        Ed25519VerifyError::BadSlice => TxV1Error::ParseError("bad signature or pubkey slice"),
+        Ed25519VerifyError::InvalidPubkey(_) | Ed25519VerifyError::InvalidSignature(_) => {
+            TxV1Error::InvalidSignature
+        }
+    })
 }
 
 #[cfg(test)]
@@ -982,7 +804,6 @@ mod tests {
         method: u8,
         decode_break: u8,
     ) -> Instruction {
-        const POST_CHUNK_DISCRIMINATOR: [u8; 8] = [209, 8, 101, 123, 165, 205, 108, 54];
         let mut data = Vec::with_capacity(8 + 4 + 4 + chunk.len() + 2);
         data.extend_from_slice(&POST_CHUNK_DISCRIMINATOR);
         data.extend_from_slice(&index.to_le_bytes());
