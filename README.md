@@ -2,6 +2,8 @@
 
 macOS-native, syscall-minimized Rust Solana TPU QUIC sender designed for 4 KB (4,096-byte `txv1`) transactions, modeled after `rpcpool/yellowstone-jet`.
 
+See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for deployment options, Mermaid data-flow diagrams, HTTP/CLI contracts, benchmarks, and Rule #5 caveats.
+
 ## Architecture
 
 - **`src/macos_udp.rs`**: Custom `quinn::AsyncUdpSocket` backed by Darwin `sendmsg_x` / `recvmsg_x` batched UDP syscalls (`msghdr_x` ARM64 ABI verified with `offset_of!` unit tests), thread-local pre-allocated batch scratch buffers (up to 64 datagrams/syscall, zero heap allocations, zero locks), `tokio::io::unix::AsyncFd` (`kqueue`), `SO_SNDBUF`/`SO_RCVBUF` tuned to 8 MiB (`kern.ipc.maxsockbuf`), `SO_NOSIGPIPE`, `IP_DONTFRAG`, `SO_REUSEADDR`, and exact atomic syscall/datagram counters. Enables `quinn-udp/fast-apple-datapath` so `quinn` passes 32 receive slots into `poll_recv`.
