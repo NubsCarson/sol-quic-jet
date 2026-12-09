@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
+use pin_project_lite::pin_project;
 use quinn::{AsyncUdpSocket, UdpPoller};
 use quinn_udp::{EcnCodepoint, RecvMeta, Transmit};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -76,6 +77,8 @@ const _: () = {
     assert!(mem::align_of::<AlignedCmsg>() >= mem::align_of::<libc::cmsghdr>());
     assert!(mem::size_of::<msghdr_x>() == 56);
     assert!(mem::align_of::<msghdr_x>() == 8);
+    assert!(mem::size_of::<IoSliceMut<'_>>() == mem::size_of::<libc::iovec>());
+    assert!(mem::align_of::<IoSliceMut<'_>>() == mem::align_of::<libc::iovec>());
 };
 
 struct SendBatchScratch {
@@ -290,20 +293,29 @@ impl MacOsBatchUdpSocket {
         while offset < payloads.len() {
             let chunk = &payloads[offset..(offset + MAX_BATCH_SIZE).min(payloads.len())];
             let sent = SEND_SCRATCH.with(|cell| -> io::Result<usize> {
-                let mut scratch = cell.borrow_mut();
-                let addr_len = write_sockaddr(dest, &mut scratch.addrs[0]);
-                let addr_ptr = (&scratch.addrs[0] as *const libc::sockaddr_storage)
-                    as *mut libc::c_void;
+                // Single RefMut deref upfront to avoid re-borrowing the whole struct
+                // after raw pointers into its fields are taken (Stacked Borrows soundness).
+                let mut guard = cell.borrow_mut();
+                let scratch = &mut *guard;
 
+                // Phase 1: Initialize destination address and all iovecs before taking base pointers.
+                let addr_len = write_sockaddr(dest, &mut scratch.addrs[0]);
                 for (i, payload) in chunk.iter().enumerate() {
                     scratch.iovs[i] = libc::iovec {
                         iov_base: payload.as_ptr() as *mut libc::c_void,
                         iov_len: payload.len(),
                     };
+                }
+
+                // Phase 2: Take raw base pointers once and populate hdrs via pointer arithmetic
+                // without re-borrowing `scratch.addrs` or `scratch.iovs`.
+                let addr_ptr = scratch.addrs.as_ptr() as *mut libc::c_void;
+                let iovs_ptr = scratch.iovs.as_mut_ptr();
+                for (i, payload) in chunk.iter().enumerate() {
                     scratch.hdrs[i] = msghdr_x {
                         msg_name: addr_ptr,
                         msg_namelen: addr_len,
-                        msg_iov: &mut scratch.iovs[i] as *mut libc::iovec,
+                        msg_iov: unsafe { iovs_ptr.add(i) },
                         msg_iovlen: 1,
                         msg_control: ptr::null_mut(),
                         msg_controllen: 0,
@@ -312,13 +324,16 @@ impl MacOsBatchUdpSocket {
                     };
                 }
 
+                // Phase 3: Execute sendmsg_x using only hdrs_ptr (zero re-borrows of scratch).
+                let hdrs_ptr = scratch.hdrs.as_ptr();
                 let mut sent_in_chunk = 0usize;
                 while sent_in_chunk < chunk.len() {
                     let remaining = chunk.len() - sent_in_chunk;
-                    let hdr_ptr = unsafe { scratch.hdrs.as_ptr().add(sent_in_chunk) };
-                    // SAFETY: hdr_ptr points to `remaining` initialized msghdr_x entries whose
-                    // msg_name and msg_iov point into scratch/payloads alive for the syscall.
-                    let rc = unsafe { sendmsg_x(fd, hdr_ptr, remaining as libc::c_uint, 0) };
+                    // SAFETY: hdrs_ptr.add(sent_in_chunk) points to `remaining` initialized
+                    // msghdr_x entries whose addr/iov pointers remain live and unaliased.
+                    let rc = unsafe {
+                        sendmsg_x(fd, hdrs_ptr.add(sent_in_chunk), remaining as libc::c_uint, 0)
+                    };
                     if rc >= 0 {
                         let n = rc as usize;
                         if n == 0 {
@@ -422,33 +437,48 @@ impl MacOsBatchUdpSocket {
         let fd = self.raw_fd();
 
         RECV_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
+            // Single RefMut deref upfront so field pointers stay valid through recvmsg_x.
+            let mut guard = cell.borrow_mut();
+            let scratch = &mut *guard;
             let namelen = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
 
-            for (i, buf) in bufs.iter_mut().enumerate().take(max_count) {
-                // Critical Darwin quirk: recvmsg_x does NOT overwrite msg_controllen,
-                // so control buffers MUST be zero-filled before each call.
+            // Phase 1: Capture buffer lengths and zero-fill control buffers before taking pointers.
+            // Critical Darwin quirk: recvmsg_x does NOT overwrite msg_controllen,
+            // so control buffers MUST be zero-filled before each call.
+            let mut buf_lens = [0usize; MAX_BATCH_SIZE];
+            for i in 0..max_count {
+                buf_lens[i] = bufs[i].len();
                 scratch.ctrls[i].0.fill(0);
+            }
+
+            // Phase 2: Take raw base pointers once and populate hdrs without re-borrowing
+            // `bufs`, `scratch.names`, or `scratch.ctrls` until after recvmsg_x returns.
+            let names_ptr = scratch.names.as_mut_ptr();
+            let ctrls_ptr = scratch.ctrls.as_mut_ptr();
+            let iovs_ptr = bufs.as_mut_ptr() as *mut libc::iovec;
+
+            for (i, &buf_len) in buf_lens.iter().enumerate().take(max_count) {
                 scratch.hdrs[i] = msghdr_x {
-                    msg_name: (&mut scratch.names[i] as *mut libc::sockaddr_storage)
-                        as *mut libc::c_void,
+                    msg_name: unsafe { names_ptr.add(i) } as *mut libc::c_void,
                     msg_namelen: namelen,
-                    msg_iov: (buf as *mut IoSliceMut<'_>) as *mut libc::iovec,
+                    msg_iov: unsafe { iovs_ptr.add(i) },
                     msg_iovlen: 1,
-                    msg_control: scratch.ctrls[i].0.as_mut_ptr() as *mut libc::c_void,
+                    // AlignedCmsg is repr(C) wrapping [u8; CMSG_LEN], so pointer matches byte 0.
+                    msg_control: unsafe { ctrls_ptr.add(i) } as *mut libc::c_void,
                     msg_controllen: CMSG_LEN as libc::socklen_t,
                     msg_flags: 0,
-                    msg_datalen: buf.len(),
+                    msg_datalen: buf_len,
                 };
             }
 
+            // Phase 3: Execute recvmsg_x using only hdrs_ptr.
+            let hdrs_ptr = scratch.hdrs.as_mut_ptr();
             let count = loop {
-                // SAFETY: hdrs[..max_count] point to valid scratch storage and caller bufs.
-                let rc = unsafe {
-                    recvmsg_x(fd, scratch.hdrs.as_mut_ptr(), max_count as libc::c_uint, 0)
-                };
+                // SAFETY: hdrs_ptr points to `max_count` initialized msghdr_x entries whose
+                // names/iovs/ctrls base pointers are valid and unaliased for the syscall.
+                let rc = unsafe { recvmsg_x(fd, hdrs_ptr, max_count as libc::c_uint, 0) };
                 if rc >= 0 {
-                    break rc as usize;
+                    break (rc as usize).min(max_count);
                 }
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -457,9 +487,10 @@ impl MacOsBatchUdpSocket {
                 return Err(err);
             };
 
+            // Phase 4: Syscall complete; safe to read scratch fields and clamp msg_datalen.
             let mut total_bytes = 0u64;
             for (i, slot) in meta.iter_mut().enumerate().take(count) {
-                let len = scratch.hdrs[i].msg_datalen;
+                let len = scratch.hdrs[i].msg_datalen.min(buf_lens[i]);
                 total_bytes += len as u64;
                 *slot = decode_recv_meta(&scratch.names[i], &scratch.hdrs[i], len);
             }
@@ -479,30 +510,30 @@ impl MacOsBatchUdpSocket {
         let skip_v4_tos = self.skip_ipv4_tos.load(Ordering::Relaxed);
 
         SEND_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            let addr_len = write_sockaddr(transmit.destination, &mut scratch.addrs[0]);
-            let addr_ptr =
-                (&scratch.addrs[0] as *const libc::sockaddr_storage) as *mut libc::c_void;
+            // Single RefMut deref upfront so field raw pointers are never invalidated.
+            let mut guard = cell.borrow_mut();
+            let scratch = &mut *guard;
 
-            // Prepare cmsg once if ECN or explicit src_ip is requested; otherwise zero-cost null cmsg.
+            // Phase 1: Populate shared destination address and optional cmsg once.
+            let addr_len = write_sockaddr(transmit.destination, &mut scratch.addrs[0]);
             let mut has_cmsg = false;
             let mut cmsg_len: libc::socklen_t = 0;
             if transmit.ecn.is_some() || transmit.src_ip.is_some() {
-                cmsg_len = encode_send_cmsg(
-                    transmit,
-                    &mut scratch.ctrls[0],
-                    skip_v4_tos,
-                );
+                cmsg_len = encode_send_cmsg(transmit, &mut scratch.ctrls[0], skip_v4_tos);
                 has_cmsg = cmsg_len > 0;
             }
+
+            let addr_ptr = scratch.addrs.as_ptr() as *mut libc::c_void;
             let ctrl_ptr = if has_cmsg {
-                scratch.ctrls[0].0.as_mut_ptr() as *mut libc::c_void
+                scratch.ctrls.as_mut_ptr() as *mut libc::c_void
             } else {
                 ptr::null_mut()
             };
 
+            let mut total_sent = 0usize;
             let mut chunks = transmit.contents.chunks(seg_size).peekable();
             while chunks.peek().is_some() {
+                // Phase 2a: Write all iovecs for this batch before taking `iovs_ptr`.
                 let mut cnt = 0usize;
                 let mut chunk_lens = [0usize; MAX_BATCH_SIZE];
                 while cnt < MAX_BATCH_SIZE {
@@ -514,30 +545,39 @@ impl MacOsBatchUdpSocket {
                         iov_base: chunk.as_ptr() as *mut libc::c_void,
                         iov_len: chunk.len(),
                     };
-                    scratch.hdrs[cnt] = msghdr_x {
-                        msg_name: addr_ptr,
-                        msg_namelen: addr_len,
-                        msg_iov: &mut scratch.iovs[cnt] as *mut libc::iovec,
-                        msg_iovlen: 1,
-                        msg_control: ctrl_ptr,
-                        msg_controllen: cmsg_len,
-                        msg_flags: 0,
-                        msg_datalen: chunk.len(),
-                    };
                     cnt += 1;
                 }
 
+                // Phase 2b: Take `iovs_ptr` once and populate hdrs without re-borrowing iovs/addrs/ctrls.
+                let iovs_ptr = scratch.iovs.as_mut_ptr();
+                let active_ctrl_ptr = if has_cmsg { ctrl_ptr } else { ptr::null_mut() };
+                let active_cmsg_len = if has_cmsg { cmsg_len } else { 0 };
+                for (i, &len) in chunk_lens.iter().enumerate().take(cnt) {
+                    scratch.hdrs[i] = msghdr_x {
+                        msg_name: addr_ptr,
+                        msg_namelen: addr_len,
+                        msg_iov: unsafe { iovs_ptr.add(i) },
+                        msg_iovlen: 1,
+                        msg_control: active_ctrl_ptr,
+                        msg_controllen: active_cmsg_len,
+                        msg_flags: 0,
+                        msg_datalen: len,
+                    };
+                }
+
+                // Phase 3: Submit batch via sendmsg_x.
                 let mut sent = 0usize;
                 while sent < cnt {
                     let remaining = cnt - sent;
                     let hdr_ptr = unsafe { scratch.hdrs.as_ptr().add(sent) };
-                    // SAFETY: hdrs[sent..cnt] point into scratch and transmit.contents, all valid.
+                    // SAFETY: hdr_ptr points to `remaining` initialized msghdr_x entries whose
+                    // addr/ctrl/iov pointers remain live and unaliased through the syscall.
                     let rc = unsafe { sendmsg_x(fd, hdr_ptr, remaining as libc::c_uint, 0) };
                     if rc >= 0 {
                         let n = rc as usize;
                         if n == 0 {
                             self.stats.send_would_block.fetch_add(1, Ordering::Relaxed);
-                            if sent == 0 {
+                            if total_sent == 0 {
                                 return Err(io::Error::new(
                                     io::ErrorKind::WouldBlock,
                                     "sendmsg_x returned 0",
@@ -551,6 +591,7 @@ impl MacOsBatchUdpSocket {
                             .sum();
                         self.stats.record_send(n as u64, bytes);
                         sent += n;
+                        total_sent += n;
                     } else {
                         let err = io::Error::last_os_error();
                         if err.kind() == io::ErrorKind::Interrupted {
@@ -567,7 +608,7 @@ impl MacOsBatchUdpSocket {
                         }
                         if err.kind() == io::ErrorKind::WouldBlock {
                             self.stats.send_would_block.fetch_add(1, Ordering::Relaxed);
-                            if sent > 0 {
+                            if total_sent > 0 {
                                 // Tail dropped on UDP backpressure; QUIC loss recovery handles it.
                                 return Ok(());
                             }
@@ -581,29 +622,36 @@ impl MacOsBatchUdpSocket {
     }
 }
 
-struct MacOsUdpPoller {
-    socket: Arc<MacOsBatchUdpSocket>,
-    fut: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
+pin_project! {
+    /// Zero-allocation-on-WouldBlock, multi-waiter-safe `UdpPoller` backed by `AsyncFd::writable()`.
+    /// Stores the concrete wait future inline inside the pinned poller (no per-poll heap boxing,
+    /// and avoids `AsyncFd::poll_write_ready`'s single-waker overwrite across concurrent connections).
+    struct MacOsUdpPoller<MakeFut, Fut> {
+        make_fut: MakeFut,
+        #[pin]
+        fut: Option<Fut>,
+    }
 }
 
-impl fmt::Debug for MacOsUdpPoller {
+impl<MakeFut, Fut> fmt::Debug for MacOsUdpPoller<MakeFut, Fut> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MacOsUdpPoller").finish_non_exhaustive()
     }
 }
 
-impl UdpPoller for MacOsUdpPoller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.fut.is_none() {
-            let socket = self.socket.clone();
-            self.fut = Some(Box::pin(async move {
-                let _guard = socket.io.writable().await?;
-                Ok(())
-            }));
+impl<MakeFut, Fut> UdpPoller for MacOsUdpPoller<MakeFut, Fut>
+where
+    MakeFut: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<()>> + Send + Sync + 'static,
+{
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut this = self.project();
+        if this.fut.is_none() {
+            this.fut.set(Some((this.make_fut)()));
         }
-        let res = self.fut.as_mut().unwrap().as_mut().poll(cx);
+        let res = this.fut.as_mut().as_pin_mut().unwrap().poll(cx);
         if res.is_ready() {
-            self.fut = None;
+            this.fut.set(None);
         }
         res
     }
@@ -612,7 +660,13 @@ impl UdpPoller for MacOsUdpPoller {
 impl AsyncUdpSocket for MacOsBatchUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(MacOsUdpPoller {
-            socket: self,
+            make_fut: move || {
+                let socket = self.clone();
+                async move {
+                    let _guard = socket.io.writable().await?;
+                    Ok(())
+                }
+            },
             fut: None,
         })
     }
@@ -881,31 +935,42 @@ fn decode_recv_meta(
         let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&std_hdr) };
         while !cmsg.is_null() {
             let hdr_val = unsafe { ptr::read_unaligned(cmsg) };
-            // On macOS recvmsg_x leaves msg_controllen unchanged; zero-filled tail terminates iteration.
-            if hdr_val.cmsg_len == 0 {
+            let cmsg_len = hdr_val.cmsg_len as usize;
+            // On macOS recvmsg_x leaves msg_controllen unchanged; zero-filled tail or
+            // malformed short cmsg header terminates iteration safely.
+            if cmsg_len < mem::size_of::<libc::cmsghdr>() {
                 break;
             }
             let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
+            let need_u8 = unsafe { libc::CMSG_LEN(mem::size_of::<u8>() as libc::c_uint) as usize };
+            let need_int =
+                unsafe { libc::CMSG_LEN(mem::size_of::<libc::c_int>() as libc::c_uint) as usize };
+            let need_in_addr =
+                unsafe { libc::CMSG_LEN(mem::size_of::<libc::in_addr>() as libc::c_uint) as usize };
+            let need_in6_pktinfo = unsafe {
+                libc::CMSG_LEN(mem::size_of::<libc::in6_pktinfo>() as libc::c_uint) as usize
+            };
+
             match (hdr_val.cmsg_level, hdr_val.cmsg_type) {
-                (libc::IPPROTO_IP, libc::IP_TOS) | (libc::IPPROTO_IP, libc::IP_RECVTOS) => {
+                (libc::IPPROTO_IP, libc::IP_TOS) | (libc::IPPROTO_IP, libc::IP_RECVTOS)
+                    if cmsg_len >= need_u8 =>
+                {
                     // Darwin IP_RECVTOS delivers a single u8 byte (cmsg_len = 13).
                     ecn_bits = unsafe { ptr::read_unaligned(data_ptr) };
                 }
-                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
-                    let u8_len = unsafe { libc::CMSG_LEN(1) as libc::socklen_t };
-                    if hdr_val.cmsg_len == u8_len {
-                        ecn_bits = unsafe { ptr::read_unaligned(data_ptr) };
-                    } else {
-                        let v = unsafe { ptr::read_unaligned(data_ptr as *const libc::c_int) };
-                        ecn_bits = v as u8;
-                    }
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) if cmsg_len == need_u8 => {
+                    ecn_bits = unsafe { ptr::read_unaligned(data_ptr) };
                 }
-                (libc::IPPROTO_IP, libc::IP_RECVDSTADDR) => {
+                (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) if cmsg_len >= need_int => {
+                    let v = unsafe { ptr::read_unaligned(data_ptr as *const libc::c_int) };
+                    ecn_bits = v as u8;
+                }
+                (libc::IPPROTO_IP, libc::IP_RECVDSTADDR) if cmsg_len >= need_in_addr => {
                     let in_addr =
                         unsafe { ptr::read_unaligned(data_ptr as *const libc::in_addr) };
                     dst_ip = Some(IpAddr::V4(Ipv4Addr::from(in_addr.s_addr.to_ne_bytes())));
                 }
-                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
+                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) if cmsg_len >= need_in6_pktinfo => {
                     let pktinfo =
                         unsafe { ptr::read_unaligned(data_ptr as *const libc::in6_pktinfo) };
                     dst_ip = Some(IpAddr::V6(Ipv6Addr::from(pktinfo.ipi6_addr.s6_addr)));

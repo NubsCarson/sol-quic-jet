@@ -72,6 +72,7 @@ pub struct QuicBenchReport {
     pub expected_deliveries: u64,
     pub valid_deliveries: u64,
     pub invalid_deliveries: u64,
+    pub total_bytes_received: u64,
     pub unique_tps: f64,
     pub stream_tps: f64,
     pub payload_mbps: f64,
@@ -297,11 +298,13 @@ pub async fn run_local_benchmark(cfg: BenchConfig) -> Result<QuicBenchReport> {
 
     let mut valid_deliveries = 0u64;
     let mut invalid_deliveries = 0u64;
+    let mut total_bytes_received = 0u64;
     let mut receiver_udp = UdpStatsSnapshot::default();
     for v in &validators {
         let s = v.stats();
         valid_deliveries += s.valid_txs;
         invalid_deliveries += s.invalid_txs;
+        total_bytes_received += s.bytes_received;
         receiver_udp.merge(&v.udp_stats());
     }
     let sender_udp = pool.udp_stats_snapshot();
@@ -337,6 +340,7 @@ pub async fn run_local_benchmark(cfg: BenchConfig) -> Result<QuicBenchReport> {
         expected_deliveries,
         valid_deliveries,
         invalid_deliveries,
+        total_bytes_received,
         unique_tps,
         stream_tps,
         payload_mbps,
@@ -405,8 +409,12 @@ pub fn print_bench_report(r: &QuicBenchReport) {
     println!();
     println!("--- End-to-End 4 KB txv1 over QUIC + TLS 1.3 + sendmsg_x/recvmsg_x ---");
     println!(
-        "Verified delivery  : {}/{} valid 4 KB txv1 (invalid={})",
-        r.valid_deliveries, r.expected_deliveries, r.invalid_deliveries
+        "Verified delivery  : {}/{} valid 4 KB txv1 (invalid={}, bytes_received={}/{})",
+        r.valid_deliveries,
+        r.expected_deliveries,
+        r.invalid_deliveries,
+        r.total_bytes_received,
+        r.expected_deliveries * r.tx_size as u64
     );
     println!(
         "Wall time          : dispatch={:.2} ms, full_e2e_verified={:.2} ms",

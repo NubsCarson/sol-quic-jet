@@ -158,14 +158,18 @@ async fn main() -> Result<()> {
             })
             .await?;
             print_bench_report(&report);
+            let expected_bytes = report.expected_deliveries * report.tx_size as u64;
             if report.valid_deliveries != report.expected_deliveries
                 || report.invalid_deliveries != 0
+                || report.total_bytes_received != expected_bytes
             {
                 bail!(
-                    "benchmark verification mismatch: valid={}/{}, invalid={}",
+                    "benchmark verification mismatch: valid={}/{}, invalid={}, bytes={}/{}",
                     report.valid_deliveries,
                     report.expected_deliveries,
-                    report.invalid_deliveries
+                    report.invalid_deliveries,
+                    report.total_bytes_received,
+                    expected_bytes
                 );
             }
             Ok(())

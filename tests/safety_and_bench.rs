@@ -42,6 +42,7 @@ async fn local_4kb_quic_bench_exceeds_300_tps_and_batches_syscalls() {
 
     assert_eq!(report.valid_deliveries, 600);
     assert_eq!(report.invalid_deliveries, 0);
+    assert_eq!(report.total_bytes_received, 600 * MAX_TX_V1_SIZE as u64);
     assert!(
         report.unique_tps >= 300.0,
         "expected >= 300 TPS, got {:.1}",
