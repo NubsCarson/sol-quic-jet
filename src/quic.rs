@@ -14,9 +14,10 @@ use quinn::{
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
 
+use crate::filter::verify_legacy_tx_signatures;
 use crate::identity::{QuicIdentity, sni_for_peer};
 use crate::macos_udp::{MacOsBatchUdpSocket, SocketTuningInfo, UdpStatsSnapshot};
-use crate::txv1::{MAX_TX_V1_SIZE, ParsedTxV1};
+use crate::txv1::{MAX_TX_V1_SIZE, ParsedTxV1, V1_VERSION_BYTE};
 
 #[derive(Debug, Error)]
 pub enum QuicSendError {
@@ -392,6 +393,21 @@ impl JetQuicPool {
         dispatched
     }
 
+    /// Wait-free count of unique peers that currently have at least one live warm QUIC connection.
+    pub fn count_warm_peers(&self, peers: &[SocketAddr]) -> usize {
+        peers
+            .iter()
+            .filter(|peer| {
+                self.endpoints.iter().any(|ep| {
+                    ep.conns
+                        .load()
+                        .get(peer)
+                        .is_some_and(|c| c.close_reason().is_none())
+                })
+            })
+            .count()
+    }
+
     /// Gracefully close all endpoints cleanly.
     pub fn close_all(&self) {
         for ep in &self.endpoints {
@@ -420,6 +436,9 @@ pub struct MockTpuValidator {
     stats: Arc<MockValidatorStats>,
     done_notify: Arc<Notify>,
     target_txs: Arc<AtomicU64>,
+    streams_notify: Arc<Notify>,
+    target_streams: Arc<AtomicU64>,
+    captured: Option<Arc<std::sync::Mutex<Vec<Bytes>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -454,6 +473,11 @@ impl MockValidatorStats {
 
 impl MockTpuValidator {
     pub fn start(verify_signatures: bool) -> Result<Self> {
+        Self::start_with_capture(verify_signatures, false)
+    }
+
+    /// Start a local mock Solana TPU QUIC validator with optional raw tx byte capture for tests.
+    pub fn start_with_capture(verify_signatures: bool, capture_payloads: bool) -> Result<Self> {
         let identity = QuicIdentity::generate_random();
         let crypto = identity.build_mock_server_crypto_config()?;
 
@@ -484,17 +508,26 @@ impl MockTpuValidator {
         let stats = Arc::new(MockValidatorStats::default());
         let done_notify = Arc::new(Notify::new());
         let target_txs = Arc::new(AtomicU64::new(u64::MAX));
+        let streams_notify = Arc::new(Notify::new());
+        let target_streams = Arc::new(AtomicU64::new(u64::MAX));
+        let captured = capture_payloads.then(|| Arc::new(std::sync::Mutex::new(Vec::new())));
 
         let ep_accept = endpoint.clone();
         let stats_accept = stats.clone();
         let notify_accept = done_notify.clone();
         let target_accept = target_txs.clone();
+        let streams_notify_accept = streams_notify.clone();
+        let target_streams_accept = target_streams.clone();
+        let captured_accept = captured.clone();
 
         tokio::spawn(async move {
             while let Some(incoming) = ep_accept.accept().await {
                 let stats_conn = stats_accept.clone();
                 let notify_conn = notify_accept.clone();
                 let target_conn = target_accept.clone();
+                let streams_notify_conn = streams_notify_accept.clone();
+                let target_streams_conn = target_streams_accept.clone();
+                let captured_conn = captured_accept.clone();
                 tokio::spawn(async move {
                     let Ok(conn) = incoming.await else {
                         return;
@@ -509,21 +542,32 @@ impl MockTpuValidator {
                         let stats_s = stats_conn.clone();
                         let notify_s = notify_conn.clone();
                         let target_s = target_conn.clone();
+                        let streams_notify_s = streams_notify_conn.clone();
+                        let target_streams_s = target_streams_conn.clone();
+                        let captured_s = captured_conn.clone();
                         tokio::spawn(async move {
                             match recv.read_to_end(MAX_TX_V1_SIZE + 1).await {
                                 Ok(buf) => {
-                                    stats_s.streams_received.fetch_add(1, Ordering::Relaxed);
                                     stats_s
                                         .bytes_received
                                         .fetch_add(buf.len() as u64, Ordering::Relaxed);
 
                                     let ok = if verify_signatures {
-                                        ParsedTxV1::parse_and_verify(&buf).is_ok()
+                                        if buf.first() == Some(&V1_VERSION_BYTE) {
+                                            ParsedTxV1::parse_and_verify(&buf).is_ok()
+                                        } else {
+                                            verify_legacy_tx_signatures(&buf).is_ok()
+                                        }
                                     } else {
                                         !buf.is_empty() && buf.len() <= MAX_TX_V1_SIZE
                                     };
 
                                     if ok {
+                                        if let Some(ref cap) = captured_s
+                                            && let Ok(mut guard) = cap.lock()
+                                        {
+                                            guard.push(Bytes::from(buf));
+                                        }
                                         let prev =
                                             stats_s.valid_txs.fetch_add(1, Ordering::Relaxed);
                                         if prev + 1 >= target_s.load(Ordering::Relaxed) {
@@ -532,9 +576,19 @@ impl MockTpuValidator {
                                     } else {
                                         stats_s.invalid_txs.fetch_add(1, Ordering::Relaxed);
                                     }
+                                    let prev_s =
+                                        stats_s.streams_received.fetch_add(1, Ordering::Relaxed);
+                                    if prev_s + 1 >= target_streams_s.load(Ordering::Relaxed) {
+                                        streams_notify_s.notify_waiters();
+                                    }
                                 }
                                 Err(_) => {
                                     stats_s.invalid_txs.fetch_add(1, Ordering::Relaxed);
+                                    let prev_s =
+                                        stats_s.streams_received.fetch_add(1, Ordering::Relaxed);
+                                    if prev_s + 1 >= target_streams_s.load(Ordering::Relaxed) {
+                                        streams_notify_s.notify_waiters();
+                                    }
                                 }
                             }
                         });
@@ -550,7 +604,17 @@ impl MockTpuValidator {
             stats,
             done_notify,
             target_txs,
+            streams_notify,
+            target_streams,
+            captured,
         })
+    }
+
+    pub fn captured_payloads(&self) -> Vec<Bytes> {
+        self.captured
+            .as_ref()
+            .and_then(|c| c.lock().ok().map(|g| g.clone()))
+            .unwrap_or_default()
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -589,6 +653,27 @@ impl MockTpuValidator {
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return self.stats.valid_txs.load(Ordering::Relaxed) >= target;
+            }
+        }
+    }
+
+    pub async fn wait_until_streams_received(&self, target: u64, timeout: Duration) -> bool {
+        self.target_streams.store(target, Ordering::Relaxed);
+        if self.stats.streams_received.load(Ordering::Relaxed) >= target {
+            self.streams_notify.notify_waiters();
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.stats.streams_received.load(Ordering::Relaxed) >= target {
+                return true;
+            }
+            let notified = self.streams_notify.notified();
+            if self.stats.streams_received.load(Ordering::Relaxed) >= target {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.stats.streams_received.load(Ordering::Relaxed) >= target;
             }
         }
     }

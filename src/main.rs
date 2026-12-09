@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ use tokio::sync::{Semaphore, watch};
 use sol_quic_jet::bench::{BenchConfig, print_bench_report, run_local_benchmark};
 use sol_quic_jet::identity::load_solana_keypair;
 use sol_quic_jet::quic::{JetQuicPool, QuicPoolConfig};
+use sol_quic_jet::relay::{RelayConfig, RelayModeConfig, RelayServer};
 use sol_quic_jet::rpc_control::{
     ControlPlaneConfig, MAINNET_RPC_URL, RpcControlClient, spawn_background_control_plane,
 };
@@ -123,6 +125,46 @@ enum Command {
         #[arg(long, default_value_t = 64)]
         concurrency: usize,
     },
+
+    /// Run stateless IQLabs-only HTTP-to-QUIC TPU relay for browser-signed 4 KB txv1 bursts.
+    Relay {
+        /// Local HTTP listen address (e.g. 127.0.0.1:4899).
+        #[arg(long, default_value = "127.0.0.1:4899")]
+        bind: SocketAddr,
+        /// Spin up N local mock Solana TPU QUIC leaders on 127.0.0.1 for 0-SOL E2E testing.
+        #[arg(long)]
+        local_mock: Option<usize>,
+        /// Solana RPC URL (background control plane only when --local-mock is not set).
+        #[arg(long, default_value = MAINNET_RPC_URL)]
+        rpc_url: String,
+        /// Explicit safety gate required to dispatch real mainnet QUIC transactions (otherwise dry-run warmup only).
+        #[arg(long, default_value_t = false)]
+        confirm_mainnet_send: bool,
+        /// Number of independent QUIC endpoints / random Ed25519 identities / UDP sockets.
+        #[arg(long, default_value_t = 8)]
+        endpoints: usize,
+        /// Number of leaders to fan out each transaction to in parallel.
+        #[arg(long, default_value_t = 4)]
+        fanout: usize,
+        /// Maximum concurrent in-flight QUIC uni streams across the pool.
+        #[arg(long, default_value_t = 256)]
+        concurrency: usize,
+        /// Maximum transactions accepted in a single POST /tpu/blast request.
+        #[arg(long, default_value_t = 512)]
+        max_batch: usize,
+        /// Maximum HTTP request body size in bytes (enforced with HTTP 413).
+        #[arg(long, default_value_t = 4_194_304)]
+        max_body_bytes: usize,
+        /// Maximum concurrent in-flight HTTP POST /tpu/blast requests (HTTP 429 if saturated).
+        #[arg(long, default_value_t = 16)]
+        max_inflight_requests: usize,
+        /// Upcoming leader slots to pre-warm ahead of schedule in mainnet mode.
+        #[arg(long, default_value_t = 32)]
+        lookahead_slots: u64,
+        /// Prefer tpuForwardsQuic over tpuQuic in mainnet mode.
+        #[arg(long, default_value_t = false)]
+        prefer_forwards: bool,
+    },
 }
 
 #[tokio::main]
@@ -224,6 +266,46 @@ async fn main() -> Result<()> {
                 compute_unit_limit,
                 concurrency,
             )
+            .await
+        }
+
+        Command::Relay {
+            bind,
+            local_mock,
+            rpc_url,
+            confirm_mainnet_send,
+            endpoints,
+            fanout,
+            concurrency,
+            max_batch,
+            max_body_bytes,
+            max_inflight_requests,
+            lookahead_slots,
+            prefer_forwards,
+        } => {
+            if local_mock.is_some() && confirm_mainnet_send {
+                bail!("--local-mock and --confirm-mainnet-send are mutually exclusive");
+            }
+            let mode = match local_mock {
+                Some(validators) => RelayModeConfig::LocalMock { validators },
+                None => RelayModeConfig::Mainnet {
+                    rpc_url,
+                    confirm_mainnet_send,
+                    lookahead_slots,
+                    prefer_forwards,
+                },
+            };
+            run_relay(RelayConfig {
+                bind,
+                mode,
+                endpoints,
+                fanout,
+                concurrency,
+                max_batch,
+                max_body_bytes,
+                max_inflight_requests,
+                capture_mock_payloads: false,
+            })
             .await
         }
     }
@@ -504,4 +586,62 @@ async fn run_send_mainnet(
         println!("Sample signatures  : {}", sample_sigs.join(", "));
     }
     Ok(())
+}
+
+async fn run_relay(cfg: RelayConfig) -> Result<()> {
+    let endpoints = cfg.endpoints;
+    let fanout = cfg.fanout;
+    let concurrency = cfg.concurrency;
+    let max_batch = cfg.max_batch;
+    let max_body_bytes = cfg.max_body_bytes;
+    let server = RelayServer::start(cfg).await?;
+
+    println!("=== sol-quic-jet Stateless IQLabs-Only QUIC TPU Relay ===");
+    println!("Mode               : {}", server.mode());
+    println!("HTTP bind          : http://{}", server.bound_addr());
+    println!("Allowlist          : {}", server.allowlist().join(", "));
+    println!(
+        "QUIC pool          : leaders_warmed={}, endpoints={}, fanout={}, concurrency={}",
+        server.leaders_warmed(),
+        endpoints,
+        fanout,
+        concurrency
+    );
+    println!(
+        "Limits             : max_batch={}, max_body_bytes={}",
+        max_batch, max_body_bytes
+    );
+    let mock_addrs = server.mock_leader_addrs();
+    if !mock_addrs.is_empty() {
+        let joined: Vec<String> = mock_addrs.iter().map(ToString::to_string).collect();
+        println!("Mock QUIC leaders  : {}", joined.join(", "));
+    }
+    println!("Endpoints          : GET /health, POST /tpu/blast (octet-stream | json), OPTIONS *");
+
+    wait_for_shutdown_signal().await;
+    println!("Shutting down sol-quic-jet relay...");
+    server.shutdown().await;
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
