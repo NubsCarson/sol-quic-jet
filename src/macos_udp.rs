@@ -606,6 +606,18 @@ impl MacOsBatchUdpSocket {
                             has_cmsg = false;
                             continue;
                         }
+                        if err.raw_os_error() == Some(libc::EMSGSIZE) {
+                            // Normal PMTU probe drop (e.g. VPN/utun interfaces with MTU < 1452).
+                            // Match quinn-udp: swallow EMSGSIZE so QUIC MTUD converges cleanly
+                            // instead of tearing down the connection.
+                            return Ok(());
+                        }
+                        if err.raw_os_error() == Some(libc::ENOBUFS) {
+                            // macOS BSD UDP sockets return ENOBUFS under extreme burst queue pressure.
+                            // Treat as transient UDP drop so QUIC congestion control recovers.
+                            self.stats.send_would_block.fetch_add(1, Ordering::Relaxed);
+                            return Ok(());
+                        }
                         if err.kind() == io::ErrorKind::WouldBlock {
                             self.stats.send_would_block.fetch_add(1, Ordering::Relaxed);
                             if total_sent > 0 {
