@@ -601,15 +601,29 @@ pub fn generate_v1_batch_parallel(
             let mut buf = BytesMut::with_capacity(target_size);
             buf.put_slice(&prefix);
 
-            // Fill payload directly in buffer without intermediate Vec allocation.
+            // Fill payload directly in buffer with valid printable ASCII (valid UTF-8 for Memo)
+            // and unique nonce prefix so every tx in a batch has a distinct signature.
+            const ASCII_ALPHABET: &[u8; 64] =
+                b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
             let payload_start = buf.len();
-            buf.resize(message_len, 0u8);
+            buf.resize(message_len, b'0');
             let payload = &mut buf[payload_start..message_len];
-            let nb = nonce.to_le_bytes();
-            let head = payload.len().min(8);
-            payload[..head].copy_from_slice(&nb[..head]);
+            let mut tag = [b'0'; 24];
+            let prefix_tag = b"sqj:";
+            tag[..4].copy_from_slice(prefix_tag);
+            for k in 0..16 {
+                let nibble = ((nonce >> ((15 - k) * 4)) & 0xf) as usize;
+                tag[4 + k] = ASCII_ALPHABET[nibble];
+            }
+            tag[20] = b':';
+            tag[21] = b'v';
+            tag[22] = b'1';
+            tag[23] = b':';
+            let head = payload.len().min(tag.len());
+            payload[..head].copy_from_slice(&tag[..head]);
             for (j, byte) in payload[head..].iter_mut().enumerate() {
-                *byte = ((j as u64).wrapping_mul(31).wrapping_add(nonce)) as u8;
+                let idx = ((j as u64).wrapping_mul(31).wrapping_add(nonce) & 63) as usize;
+                *byte = ASCII_ALPHABET[idx];
             }
 
             let sig = local_signer.sign(&buf[..message_len]).to_bytes();

@@ -368,9 +368,10 @@ async fn run_send_mainnet(
         .refresh_snapshot(&cluster_nodes, lookahead_slots)
         .await?;
 
-    let txs: Vec<Bytes> = if let Some(path) = raw_tx_path {
-        load_raw_txs_from_path(&path)
-            .with_context(|| format!("load pre-signed transactions from {}", path.display()))?
+    let (txs, sample_sigs): (Vec<Bytes>, Vec<String>) = if let Some(path) = raw_tx_path {
+        let loaded = load_raw_txs_from_path(&path)
+            .with_context(|| format!("load pre-signed transactions from {}", path.display()))?;
+        (loaded, Vec::new())
     } else {
         let kp_path = keypair
             .context("provide either --raw-tx-path or --keypair + --program-id")?;
@@ -383,7 +384,11 @@ async fn run_send_mainnet(
             compute_unit_limit: Some(compute_unit_limit),
             ..TxV1Config::default()
         };
-        generate_v1_batch_parallel(
+        let nonce_start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        let built = generate_v1_batch_parallel(
             &signer,
             initial_snapshot.recent_blockhash,
             prog,
@@ -391,11 +396,18 @@ async fn run_send_mainnet(
             cfg,
             count,
             tx_size,
-            1,
-        )?
-        .into_iter()
-        .map(|b| b.raw)
-        .collect()
+            nonce_start,
+        )?;
+        let mut sigs = Vec::new();
+        for b in built.iter().take(3) {
+            sigs.push(b.signature_bs58());
+        }
+        if built.len() > 3
+            && let Some(last) = built.last()
+        {
+            sigs.push(last.signature_bs58());
+        }
+        (built.into_iter().map(|b| b.raw).collect(), sigs)
     };
 
     if txs.is_empty() {
@@ -442,6 +454,7 @@ async fn run_send_mainnet(
     let start = Instant::now();
     let mut handles = Vec::with_capacity(txs.len() * fanout.max(1));
 
+    let total_txs = txs.len();
     for tx in txs {
         // Wait-free ArcSwap snapshot load (ZERO RPC, ZERO locks).
         let snap = topology.load();
@@ -462,6 +475,9 @@ async fn run_send_mainnet(
     }
     let elapsed = start.elapsed();
 
+    // Allow queued QUIC STREAM packets to flush over WAN RTT before closing connections.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
     let _ = shutdown_tx.send(true);
     let _ = bg_handle.await;
 
@@ -469,9 +485,14 @@ async fn run_send_mainnet(
     let udp = pool.udp_stats_snapshot();
     pool.close_all();
 
+    let tps = total_txs as f64 / elapsed.as_secs_f64().max(1e-9);
+    let stream_rate = ok_streams as f64 / elapsed.as_secs_f64().max(1e-9);
     println!(
-        "Mainnet send done  : elapsed={:.2} ms, streams_ok={}, streams_err={}, conn_misses={}, datagrams_sent={}, sendmsg_x_calls={}, datagrams_per_syscall={:.2}",
+        "Mainnet send done  : txs={}, elapsed={:.2} ms, tx_dispatch_tps={:.1}, stream_tps={:.1}, streams_ok={}, streams_err={}, conn_misses={}, datagrams_sent={}, sendmsg_x_calls={}, datagrams_per_syscall={:.2}",
+        total_txs,
         elapsed.as_secs_f64() * 1000.0,
+        tps,
+        stream_rate,
         ok_streams,
         err_streams,
         misses,
@@ -479,5 +500,8 @@ async fn run_send_mainnet(
         udp.sendmsg_x_calls,
         udp.datagrams_per_syscall()
     );
+    if !sample_sigs.is_empty() {
+        println!("Sample signatures  : {}", sample_sigs.join(", "));
+    }
     Ok(())
 }
