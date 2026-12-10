@@ -706,6 +706,8 @@ mod tests {
         assert_eq!(vstats.bytes_received, 128 * 4096);
 
         let ustats = pool.udp_stats_snapshot();
+        assert!(ustats.datagrams_sent >= 128);
+        #[cfg(target_os = "macos")]
         assert!(
             ustats.datagrams_per_syscall() > 1.0,
             "expected multi-datagram sendmsg_x batching, got {:?}",

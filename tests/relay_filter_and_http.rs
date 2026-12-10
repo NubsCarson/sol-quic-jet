@@ -531,6 +531,8 @@ async fn relay_e2e_350x4kb_binary_bundle_blast_high_tps_and_100pct_receipt() {
         stream_tps >= 1200.0,
         "expected high stream TPS >= 1200, got {stream_tps:.1}"
     );
+    assert!(body["datagrams_sent"].as_u64().unwrap() >= 1400);
+    #[cfg(target_os = "macos")]
     assert!(
         dgrams_per_syscall > 1.0,
         "expected Darwin sendmsg_x batching > 1.0 datagrams/syscall, got {dgrams_per_syscall:.2}"
@@ -1024,4 +1026,126 @@ async fn relay_surfpool_rpc_mode_forwards_and_stages_verified_txs() {
     server.shutdown().await;
     rpc_task.abort();
     let _ = std::fs::remove_dir_all(&stage_root);
+}
+
+#[tokio::test]
+async fn relay_graceful_shutdown_drains_inflight_request_and_closes_idle_keepalive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let mut cfg = RelayConfig::local_mock(localhost_ephemeral(), 2);
+    cfg.endpoints = 2;
+    cfg.fanout = 2;
+    let server = RelayServer::start(cfg).await.unwrap();
+    let addr = server.bound_addr();
+
+    // 1. Open an idle HTTP/1.1 keep-alive connection (GET /health, then leave socket open).
+    let mut idle_conn = TcpStream::connect(addr).await.unwrap();
+    idle_conn
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut idle_resp = vec![0u8; 4096];
+    let n = idle_conn.read(&mut idle_resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&idle_resp[..n]).starts_with("HTTP/1.1 200 OK"));
+
+    // 2. Open an in-flight POST /tpu/blast connection: send headers now, hold body briefly.
+    let signer = SigningKey::from_bytes(&[0xb4; 32]);
+    let tx_raw = make_exact_4kb_post_chunk_txv1(&signer, [0x44; 32], [0x55; 32], 7);
+    let body = encode_binary_bundle(std::slice::from_ref(&tx_raw)).unwrap();
+    let mut inflight_conn = TcpStream::connect(addr).await.unwrap();
+    let headers = format!(
+        "POST /tpu/blast HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        body.len()
+    );
+    inflight_conn.write_all(headers.as_bytes()).await.unwrap();
+    inflight_conn.flush().await.unwrap();
+
+    // Let accept loop register the in-flight request header before signaling shutdown.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 3. Initiate graceful shutdown with bounded 3s drain in background.
+    let shutdown_task =
+        tokio::spawn(async move { server.shutdown_with_timeout(Duration::from_secs(3)).await });
+
+    // Idle keep-alive connection must close promptly once shutdown starts.
+    let mut eof_buf = [0u8; 64];
+    let idle_eof = tokio::time::timeout(Duration::from_millis(500), idle_conn.read(&mut eof_buf))
+        .await
+        .expect("idle keep-alive connection must close during shutdown")
+        .unwrap();
+    assert_eq!(idle_eof, 0, "expected clean EOF on idle keep-alive socket");
+
+    // Listener must stop accepting new connections during drain.
+    assert!(
+        TcpStream::connect(addr).await.is_err(),
+        "listener should be closed once graceful shutdown begins"
+    );
+
+    // 4. Finish sending the in-flight request body; server must drain and return 200 + Connection: close.
+    inflight_conn.write_all(&body).await.unwrap();
+    inflight_conn.flush().await.unwrap();
+
+    let mut resp_bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        inflight_conn.read_to_end(&mut resp_bytes),
+    )
+    .await
+    .expect("in-flight blast must complete during drain")
+    .unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+        "expected HTTP 200 from drained in-flight request, got: {resp_str}"
+    );
+    assert!(
+        resp_str.to_ascii_lowercase().contains("connection: close"),
+        "drained response should advertise Connection: close, got: {resp_str}"
+    );
+    let body_idx = resp_str.find("\r\n\r\n").unwrap() + 4;
+    let resp_json: Value = serde_json::from_str(&resp_str[body_idx..]).unwrap();
+    assert_eq!(resp_json["ok"], true);
+    assert_eq!(resp_json["txs_blasted"], 1);
+    assert_eq!(resp_json["mock_leaders_received"], 2);
+
+    let report = shutdown_task.await.unwrap();
+    assert!(!report.timed_out, "drain should complete cleanly: {report:?}");
+    assert_eq!(report.aborted_connections, 0);
+    assert!(report.drained_connections >= 1);
+}
+
+#[tokio::test]
+async fn relay_shutdown_enforces_bounded_drain_timeout_on_stalled_client() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+
+    let mut cfg = RelayConfig::local_mock(localhost_ephemeral(), 1);
+    cfg.endpoints = 1;
+    cfg.fanout = 1;
+    let server = RelayServer::start(cfg).await.unwrap();
+    let addr = server.bound_addr();
+
+    // Open a connection and send headers promising a 100-byte body, then stall indefinitely.
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(
+            b"POST /tpu/blast HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    stalled.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let start = std::time::Instant::now();
+    let report = server.shutdown_with_timeout(Duration::from_millis(120)).await;
+    let elapsed = start.elapsed();
+
+    assert!(report.timed_out, "expected bounded drain timeout: {report:?}");
+    assert_eq!(report.aborted_connections, 1);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "bounded drain took too long: {elapsed:?}"
+    );
+    drop(stalled);
 }

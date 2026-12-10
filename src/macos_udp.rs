@@ -1,27 +1,44 @@
+#[cfg(target_os = "macos")]
 use std::cell::RefCell;
 use std::fmt;
+#[cfg(target_os = "macos")]
 use std::future::Future;
 use std::io::{self, IoSliceMut};
+#[cfg(target_os = "macos")]
 use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+#[cfg(target_os = "macos")]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+use std::net::{SocketAddr, UdpSocket};
+#[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
+#[cfg(target_os = "macos")]
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::{Context, Poll, ready};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::task::ready;
+use std::task::{Context, Poll};
 
+#[cfg(target_os = "macos")]
 use pin_project_lite::pin_project;
 use quinn::{AsyncUdpSocket, UdpPoller};
-use quinn_udp::{EcnCodepoint, RecvMeta, Transmit};
+#[cfg(target_os = "macos")]
+use quinn_udp::EcnCodepoint;
+use quinn_udp::{RecvMeta, Transmit};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+#[cfg(target_os = "macos")]
 use tokio::io::Interest;
+#[cfg(target_os = "macos")]
 use tokio::io::unix::AsyncFd;
 
 /// Maximum datagrams batched into a single macOS sendmsg_x / recvmsg_x syscall.
 pub const MAX_BATCH_SIZE: usize = 64;
 
 /// Control message buffer size (aligned to 8 bytes, matches quinn-udp).
+#[cfg(target_os = "macos")]
 const CMSG_LEN: usize = 88;
 
 /// Target socket buffer sizes in descending preference (8 MiB = kern.ipc.maxsockbuf on macOS).
@@ -35,6 +52,7 @@ const BUFFER_SIZE_LADDER: [usize; 4] = [
 /// Darwin private `struct msghdr_x` layout from XNU `bsd/sys/socket_private.h`.
 /// Verified on ARM64 macOS 26.6.2 (Darwin 25.6.0): size = 56, align = 8,
 /// first 48 bytes identical to `libc::msghdr`.
+#[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Copy, Clone)]
 #[allow(non_camel_case_types)]
@@ -49,6 +67,7 @@ pub struct msghdr_x {
     pub msg_datalen: usize,
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     /// Darwin batched datagram send syscall (`_sendmsg_x` in libsystem_kernel).
     /// Returns number of messages sent (`0..=cnt`) or `-1` with errno set.
@@ -69,10 +88,12 @@ unsafe extern "C" {
     ) -> isize;
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C, align(8))]
 #[derive(Copy, Clone)]
 struct AlignedCmsg([u8; CMSG_LEN]);
 
+#[cfg(target_os = "macos")]
 const _: () = {
     assert!(mem::align_of::<AlignedCmsg>() >= mem::align_of::<libc::cmsghdr>());
     assert!(mem::size_of::<msghdr_x>() == 56);
@@ -81,6 +102,7 @@ const _: () = {
     assert!(mem::align_of::<IoSliceMut<'_>>() == mem::align_of::<libc::iovec>());
 };
 
+#[cfg(target_os = "macos")]
 struct SendBatchScratch {
     hdrs: [msghdr_x; MAX_BATCH_SIZE],
     iovs: [libc::iovec; MAX_BATCH_SIZE],
@@ -88,6 +110,7 @@ struct SendBatchScratch {
     addrs: [libc::sockaddr_storage; MAX_BATCH_SIZE],
 }
 
+#[cfg(target_os = "macos")]
 impl SendBatchScratch {
     fn new_zeroed() -> Self {
         // SAFETY: All fields are plain C POD structs / byte arrays where all-zero is valid.
@@ -95,12 +118,14 @@ impl SendBatchScratch {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct RecvBatchScratch {
     hdrs: [msghdr_x; MAX_BATCH_SIZE],
     names: [libc::sockaddr_storage; MAX_BATCH_SIZE],
     ctrls: [AlignedCmsg; MAX_BATCH_SIZE],
 }
 
+#[cfg(target_os = "macos")]
 impl RecvBatchScratch {
     fn new_zeroed() -> Self {
         // SAFETY: All fields are plain C POD structs / byte arrays where all-zero is valid.
@@ -108,6 +133,7 @@ impl RecvBatchScratch {
     }
 }
 
+#[cfg(target_os = "macos")]
 thread_local! {
     static SEND_SCRATCH: RefCell<SendBatchScratch> = RefCell::new(SendBatchScratch::new_zeroed());
     static RECV_SCRATCH: RefCell<RecvBatchScratch> = RefCell::new(RecvBatchScratch::new_zeroed());
@@ -228,6 +254,7 @@ pub struct SocketTuningInfo {
 /// Custom macOS `quinn::AsyncUdpSocket` backed by Darwin `sendmsg_x`/`recvmsg_x`,
 /// kqueue (`tokio::io::unix::AsyncFd`), 8 MiB socket buffers, and zero-lock
 /// thread-local batch scratch buffers.
+#[cfg(target_os = "macos")]
 pub struct MacOsBatchUdpSocket {
     io: AsyncFd<UdpSocket>,
     local_addr: SocketAddr,
@@ -237,6 +264,7 @@ pub struct MacOsBatchUdpSocket {
     stats: Arc<UdpTransportStats>,
 }
 
+#[cfg(target_os = "macos")]
 impl fmt::Debug for MacOsBatchUdpSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MacOsBatchUdpSocket")
@@ -246,6 +274,7 @@ impl fmt::Debug for MacOsBatchUdpSocket {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl MacOsBatchUdpSocket {
     /// Create, tune, bind, and register a macOS batched UDP socket on the active Tokio kqueue reactor.
     pub fn bind(addr: SocketAddr) -> io::Result<Arc<Self>> {
@@ -634,6 +663,7 @@ impl MacOsBatchUdpSocket {
     }
 }
 
+#[cfg(target_os = "macos")]
 pin_project! {
     /// Zero-allocation-on-WouldBlock, multi-waiter-safe `UdpPoller` backed by `AsyncFd::writable()`.
     /// Stores the concrete wait future inline inside the pinned poller (no per-poll heap boxing,
@@ -645,12 +675,14 @@ pin_project! {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl<MakeFut, Fut> fmt::Debug for MacOsUdpPoller<MakeFut, Fut> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MacOsUdpPoller").finish_non_exhaustive()
     }
 }
 
+#[cfg(target_os = "macos")]
 impl<MakeFut, Fut> UdpPoller for MacOsUdpPoller<MakeFut, Fut>
 where
     MakeFut: Fn() -> Fut + Send + Sync + 'static,
@@ -669,6 +701,7 @@ where
     }
 }
 
+#[cfg(target_os = "macos")]
 impl AsyncUdpSocket for MacOsBatchUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(MacOsUdpPoller {
@@ -720,12 +753,232 @@ impl AsyncUdpSocket for MacOsBatchUdpSocket {
     }
 }
 
-/// Create and tune a non-blocking macOS UDP socket with:
+/// Cross-platform standard-UDP fallback backed by `quinn`'s portable `TokioRuntime`
+/// `quinn-udp` socket (which uses `sendmmsg`/`recvmmsg` + GSO on Linux) and standard
+/// `std::net::UdpSocket` datagram I/O with zero Darwin syscalls.
+#[cfg(any(not(target_os = "macos"), test))]
+mod portable {
+    use super::*;
+    use quinn::{Runtime, TokioRuntime};
+
+    pub struct StandardUdpSocket {
+        inner: Arc<dyn AsyncUdpSocket>,
+        raw_sock: UdpSocket,
+        local_addr: SocketAddr,
+        tuning: SocketTuningInfo,
+        stats: Arc<UdpTransportStats>,
+    }
+
+    impl fmt::Debug for StandardUdpSocket {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("StandardUdpSocket")
+                .field("local_addr", &self.local_addr)
+                .field("tuning", &self.tuning)
+                .finish()
+        }
+    }
+
+    impl StandardUdpSocket {
+        pub fn bind(addr: SocketAddr) -> io::Result<Arc<Self>> {
+            let (std_sock, mut tuning) = create_tuned_std_udp_socket(addr)?;
+            let local_addr = std_sock.local_addr()?;
+            let raw_sock = std_sock.try_clone()?;
+            let inner = TokioRuntime.wrap_udp_socket(std_sock)?;
+            tuning.may_fragment = inner.may_fragment();
+            Ok(Arc::new(Self {
+                inner,
+                raw_sock,
+                local_addr,
+                tuning,
+                stats: Arc::new(UdpTransportStats::default()),
+            }))
+        }
+
+        pub fn stats(&self) -> &Arc<UdpTransportStats> {
+            &self.stats
+        }
+
+        pub fn tuning(&self) -> SocketTuningInfo {
+            self.tuning
+        }
+
+        pub fn bound_addr(&self) -> SocketAddr {
+            self.local_addr
+        }
+
+        pub fn send_datagrams_batch_x(
+            &self,
+            dest: SocketAddr,
+            payloads: &[&[u8]],
+        ) -> io::Result<usize> {
+            if payloads.is_empty() {
+                return Ok(0);
+            }
+            let mut sent = 0usize;
+            for payload in payloads {
+                loop {
+                    match self.raw_sock.send_to(payload, dest) {
+                        Ok(bytes) => {
+                            self.stats.record_send(1, bytes as u64);
+                            sent += 1;
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            self.stats.send_would_block.fetch_add(1, Ordering::Relaxed);
+                            if sent > 0 {
+                                return Ok(sent);
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Ok(sent)
+        }
+
+        pub fn send_datagrams_single_sendmsg(
+            &self,
+            dest: SocketAddr,
+            payloads: &[&[u8]],
+        ) -> io::Result<(usize, u64)> {
+            let mut sent = 0usize;
+            let mut syscalls = 0u64;
+            for payload in payloads {
+                loop {
+                    syscalls += 1;
+                    match self.raw_sock.send_to(payload, dest) {
+                        Ok(_) => {
+                            sent += 1;
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            return Ok((sent, syscalls));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Ok((sent, syscalls))
+        }
+
+        pub fn recv_batch_x(
+            &self,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [RecvMeta],
+        ) -> io::Result<usize> {
+            let max_count = bufs.len().min(meta.len()).min(MAX_BATCH_SIZE);
+            if max_count == 0 {
+                return Ok(0);
+            }
+            let mut count = 0usize;
+            let mut total_bytes = 0u64;
+            while count < max_count {
+                match self.raw_sock.recv_from(&mut bufs[count]) {
+                    Ok((len, addr)) => {
+                        meta[count] = RecvMeta {
+                            addr,
+                            len,
+                            stride: len,
+                            ecn: None,
+                            dst_ip: None,
+                        };
+                        total_bytes += len as u64;
+                        count += 1;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if count > 0 {
+                            break;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        if count > 0 {
+                            break;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            if count > 0 {
+                self.stats.record_recv(count as u64, total_bytes);
+            }
+            Ok(count)
+        }
+    }
+
+    impl AsyncUdpSocket for StandardUdpSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            self.inner.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+            match self.inner.try_send(transmit) {
+                Ok(()) => {
+                    if !transmit.contents.is_empty() {
+                        let seg_size = transmit
+                            .segment_size
+                            .unwrap_or(transmit.contents.len())
+                            .max(1);
+                        let datagrams = transmit.contents.len().div_ceil(seg_size).max(1) as u64;
+                        self.stats
+                            .record_send(datagrams, transmit.contents.len() as u64);
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        self.stats.send_would_block.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut Context<'_>,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            let res = self.inner.poll_recv(cx, bufs, meta);
+            if let Poll::Ready(Ok(n)) = &res
+                && *n > 0
+            {
+                let bytes: u64 = meta.iter().take(*n).map(|m| m.len as u64).sum();
+                self.stats.record_recv(*n as u64, bytes);
+            }
+            res
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.local_addr)
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            self.inner.max_transmit_segments()
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            self.inner.max_receive_segments()
+        }
+
+        fn may_fragment(&self) -> bool {
+            self.inner.may_fragment()
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub use portable::StandardUdpSocket as MacOsBatchUdpSocket;
+
+/// Create and tune a non-blocking UDP socket with:
 /// - `SO_REUSEADDR`
-/// - `SO_NOSIGPIPE`
-/// - `SO_SNDBUF` & `SO_RCVBUF` up to 8 MiB (`kern.ipc.maxsockbuf`)
-/// - `IP_DONTFRAG` / `IPV6_DONTFRAG`
-/// - `IP_RECVTOS` / `IP_RECVDSTADDR` / `IPV6_RECVTCLASS` / `IPV6_RECVPKTINFO`
+/// - `SO_SNDBUF` & `SO_RCVBUF` up to 8 MiB
+/// - On macOS: `SO_NOSIGPIPE`, `IP_DONTFRAG`/`IPV6_DONTFRAG`, `IP_RECVTOS`, `IP_RECVDSTADDR`
 pub fn create_tuned_std_udp_socket(addr: SocketAddr) -> io::Result<(UdpSocket, SocketTuningInfo)> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
@@ -734,9 +987,6 @@ pub fn create_tuned_std_udp_socket(addr: SocketAddr) -> io::Result<(UdpSocket, S
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
-
-    let fd = sock.as_raw_fd();
-    let nosigpipe = set_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1).is_ok();
 
     for &size in &BUFFER_SIZE_LADDER {
         if sock.set_send_buffer_size(size).is_ok() {
@@ -752,28 +1002,37 @@ pub fn create_tuned_std_udp_socket(addr: SocketAddr) -> io::Result<(UdpSocket, S
     let sndbuf = sock.send_buffer_size().unwrap_or(0);
     let rcvbuf = sock.recv_buffer_size().unwrap_or(0);
 
-    let mut may_fragment = false;
-    match addr {
-        SocketAddr::V4(_) => {
-            if set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_DONTFRAG, 1).is_err() {
-                may_fragment = true;
-            }
-            let _ = set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, 1);
-            let _ = set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_RECVDSTADDR, 1);
-        }
-        SocketAddr::V6(_) => {
-            if set_sockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1).is_err() {
-                may_fragment = true;
-            }
-            let _ = set_sockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1);
-            let _ = set_sockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1);
-            if !sock.only_v6().unwrap_or(true) {
-                let _ = set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_DONTFRAG, 1);
+    #[cfg(target_os = "macos")]
+    let (nosigpipe, may_fragment) = {
+        let fd = sock.as_raw_fd();
+        let nosigpipe = set_sockopt_int(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1).is_ok();
+        let mut may_fragment = false;
+        match addr {
+            SocketAddr::V4(_) => {
+                if set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_DONTFRAG, 1).is_err() {
+                    may_fragment = true;
+                }
                 let _ = set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, 1);
                 let _ = set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_RECVDSTADDR, 1);
             }
+            SocketAddr::V6(_) => {
+                if set_sockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 1).is_err() {
+                    may_fragment = true;
+                }
+                let _ = set_sockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1);
+                let _ = set_sockopt_int(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1);
+                if !sock.only_v6().unwrap_or(true) {
+                    let _ = set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_DONTFRAG, 1);
+                    let _ = set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, 1);
+                    let _ = set_sockopt_int(fd, libc::IPPROTO_IP, libc::IP_RECVDSTADDR, 1);
+                }
+            }
         }
-    }
+        (nosigpipe, may_fragment)
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let (nosigpipe, may_fragment) = (false, true);
 
     sock.bind(&SockAddr::from(addr))?;
     let std_sock: UdpSocket = sock.into();
@@ -788,6 +1047,7 @@ pub fn create_tuned_std_udp_socket(addr: SocketAddr) -> io::Result<(UdpSocket, S
     ))
 }
 
+#[cfg(target_os = "macos")]
 fn set_sockopt_int(
     fd: libc::c_int,
     level: libc::c_int,
@@ -811,6 +1071,7 @@ fn set_sockopt_int(
     }
 }
 
+#[cfg(target_os = "macos")]
 #[inline]
 fn write_sockaddr(addr: SocketAddr, storage: &mut libc::sockaddr_storage) -> libc::socklen_t {
     match addr {
@@ -850,6 +1111,7 @@ fn write_sockaddr(addr: SocketAddr, storage: &mut libc::sockaddr_storage) -> lib
     }
 }
 
+#[cfg(target_os = "macos")]
 fn encode_send_cmsg(
     transmit: &Transmit<'_>,
     buf: &mut AlignedCmsg,
@@ -930,6 +1192,7 @@ fn encode_send_cmsg(
     total_len as libc::socklen_t
 }
 
+#[cfg(target_os = "macos")]
 fn decode_recv_meta(
     name: &libc::sockaddr_storage,
     hdr_x: &msghdr_x,
@@ -1028,9 +1291,11 @@ fn decode_recv_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use std::mem::{align_of, offset_of, size_of};
 
     /// Verify exact Darwin ARM64 `msghdr_x` C ABI layout against `libc::msghdr`.
+    #[cfg(target_os = "macos")]
     #[test]
     fn msghdr_x_abi_layout_matches_darwin_arm64() {
         assert_eq!(size_of::<msghdr_x>(), 56);
@@ -1071,6 +1336,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn socket_tuning_applies_8mib_buffers_and_dontfrag() {
         let sock = MacOsBatchUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1082,6 +1348,7 @@ mod tests {
         assert_eq!(sock.max_transmit_segments(), MAX_BATCH_SIZE);
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn sendmsg_x_and_recvmsg_x_64_datagram_roundtrip() {
         let sender = MacOsBatchUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1144,6 +1411,7 @@ mod tests {
         assert_eq!(recv_stats.datagrams_received, MAX_BATCH_SIZE as u64);
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn quinn_transmit_segments_coalesce_into_single_sendmsg_x() {
         let sender = MacOsBatchUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1196,5 +1464,124 @@ mod tests {
             total += n;
         }
         assert_eq!(total, 10);
+    }
+
+    #[tokio::test]
+    async fn portable_standard_udp_fallback_roundtrips_and_implements_async_udp_socket() {
+        let sender = portable::StandardUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let receiver = portable::StandardUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dst = receiver.bound_addr();
+        let src = sender.bound_addr();
+        assert!(sender.tuning().sndbuf > 0);
+        assert!(sender.tuning().rcvbuf > 0);
+
+        // 1. Direct batch send/recv helper roundtrip (used by bench on non-macOS hosts).
+        let owned: Vec<Vec<u8>> = (0..8)
+            .map(|i| {
+                let mut pkt = vec![0u8; 512];
+                pkt[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                pkt
+            })
+            .collect();
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let sent = sender.send_datagrams_batch_x(dst, &refs).unwrap();
+        assert_eq!(sent, 8);
+        assert_eq!(sender.stats().snapshot().datagrams_sent, 8);
+
+        let mut recv_storage = vec![vec![0u8; 1024]; 8];
+        let mut received = 0usize;
+        for _ in 0..20 {
+            if received == 8 {
+                break;
+            }
+            let rem = 8 - received;
+            let mut slices: Vec<IoSliceMut<'_>> = recv_storage[received..]
+                .iter_mut()
+                .map(|b| IoSliceMut::new(b.as_mut_slice()))
+                .collect();
+            let mut metas = vec![RecvMeta::default(); rem];
+            match receiver.recv_batch_x(&mut slices, &mut metas) {
+                Ok(n) => {
+                    for (k, m) in metas.iter().enumerate().take(n) {
+                        assert_eq!(m.addr, src);
+                        assert_eq!(m.len, 512);
+                        assert_eq!(&recv_storage[received + k][..512], owned[received + k].as_slice());
+                    }
+                    received += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                Err(e) => panic!("portable recv_batch_x failed: {e}"),
+            }
+        }
+        assert_eq!(received, 8);
+
+        // 2. Single-send helper roundtrip.
+        let (single_sent, syscalls) = sender.send_datagrams_single_sendmsg(dst, &refs[..2]).unwrap();
+        assert_eq!(single_sent, 2);
+        assert_eq!(syscalls, 2);
+
+        // Drain the 2 single-send datagrams before testing AsyncUdpSocket::poll_recv.
+        let mut drain_buf = vec![vec![0u8; 1024]; 4];
+        let mut drained = 0usize;
+        for _ in 0..20 {
+            if drained >= 2 {
+                break;
+            }
+            let mut slices: Vec<IoSliceMut<'_>> = drain_buf
+                .iter_mut()
+                .map(|b| IoSliceMut::new(b.as_mut_slice()))
+                .collect();
+            let mut metas = vec![RecvMeta::default(); 4];
+            match receiver.recv_batch_x(&mut slices, &mut metas) {
+                Ok(n) => drained += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                Err(e) => panic!("portable drain failed: {e}"),
+            }
+        }
+        assert_eq!(drained, 2);
+
+        // 3. AsyncUdpSocket try_send + create_io_poller + poll_recv contract.
+        sender.stats().reset();
+        let payload = vec![0x3c; 1200];
+        let transmit = Transmit {
+            destination: dst,
+            ecn: None,
+            contents: &payload,
+            segment_size: None,
+            src_ip: None,
+        };
+        let mut poller = sender.clone().create_io_poller();
+        loop {
+            match sender.try_send(&transmit) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                        .await
+                        .unwrap();
+                }
+                Err(e) => panic!("portable try_send failed: {e}"),
+            }
+        }
+        assert_eq!(sender.stats().snapshot().datagrams_sent, 1);
+
+        let mut bufs = vec![vec![0u8; 2048]; 4];
+        let mut got = 0usize;
+        while got < 1 {
+            let n = std::future::poll_fn(|cx| {
+                let mut iovs: Vec<IoSliceMut<'_>> =
+                    bufs.iter_mut().map(|b| IoSliceMut::new(b.as_mut_slice())).collect();
+                let mut metas = vec![RecvMeta::default(); 4];
+                receiver.poll_recv(cx, &mut iovs, &mut metas)
+            })
+            .await
+            .unwrap();
+            got += n;
+        }
+        assert_eq!(got, 1);
+        assert_eq!(&bufs[0][..1200], payload.as_slice());
     }
 }

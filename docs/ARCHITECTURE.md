@@ -36,7 +36,7 @@ There are three ways to ship browser write-path transport for Model B uploads. N
 | Process topology | 0 extra processes | 2 processes (`iq-gateway` + `sol-quic-jet` via `IQ_TPU_RELAY_URL`) | 1 single native binary (`7.71 MiB`, `0` localhost hop) |
 | Abuse protection | Relies on upstream RPC key / quota | `TxAllowlistFilter` (`ed25519-dalek`, IQLabs-only, `403` on `v0`/non-IQ) | Unified `TxAllowlistFilter` in-process (`#![forbid(unsafe_code)]`) |
 | Verified Staged Ingest synergy | None (cold `getTransaction` per chunk) | Optional `--stage-dir` shared with Bun/TS `iq-gateway` | Direct in-process staging inside one binary |
-| OS portability today | Any browser | macOS Darwin `sendmsg_x` today (needs `#[cfg]` gate for Linux) | Cross-platform `quinn-udp` out of the box |
+| OS portability today | Any browser | macOS Darwin `sendmsg_x` fast path (`#[cfg(target_os = "macos")]`) + portable `quinn-udp` standard-UDP fallback on Linux/non-macOS | Cross-platform `quinn-udp` out of the box |
 | Review & migration footprint | Baseline (no server change) | Small incremental PR on Bun/TS `iq-gateway` + opt-in sidecar | Full Rust gateway adoption |
 
 ---
@@ -52,7 +52,7 @@ flowchart LR
     F --> D["RecentSigDedup\n65,536 entries / 2s TTL"]
     D -.->|"Optional --stage-dir\nAtomic .tmp -> rename"| ST["Bounded Stage Dir\nstageDir/sessionPda/index.tx\n20k files / 128 MiB cap"]
     D --> Q["JetQuicPool\nsrc/quic.rs (ArcSwap)\nMulti-endpoint TLS 1.3"]
-    Q --> U["MacOsBatchUdpSocket\nsrc/macos_udp.rs\nDarwin sendmsg_x (up to 64/call)"]
+    Q --> U["MacOsBatchUdpSocket\nsrc/macos_udp.rs\nDarwin sendmsg_x or portable quinn-udp"]
     U -->|"0 RPC send calls\nALPN solana-tpu"| V["Solana Validator TPU\nUpcoming Leader Schedule"]
     CP["RpcControlClient\nsrc/rpc_control.rs\nBackground topology + pre-warm"] -.->|"Wait-free ArcSwap\nsnapshot publish"| Q
 ```
@@ -148,13 +148,13 @@ Error status codes (JSON body `{ ok: false, error, rejected_index, reason, progr
 |---|---|
 | `src/main.rs` | Clap CLI (`bench`, `probe-mainnet`, `send-mainnet`, `relay`), `--confirm-mainnet-send` safety gate, mutually exclusive mode checks, SIGINT/SIGTERM handling |
 | `src/lib.rs` | Library module exports (`bench`, `filter`, `identity`, `macos_udp`, `quic`, `relay`, `rpc_control`, `txv1`) |
-| `src/macos_udp.rs` | Custom `quinn::AsyncUdpSocket` over Darwin `sendmsg_x` / `recvmsg_x` (`msghdr_x` ARM64 ABI checks), thread-local 64-datagram scratch buffers, `AsyncFd` (`kqueue`), `8 MiB` socket tuning, atomic syscall counters |
+| `src/macos_udp.rs` | `#[cfg(target_os = "macos")]` custom `quinn::AsyncUdpSocket` over Darwin `sendmsg_x` / `recvmsg_x` (`msghdr_x` ARM64 ABI checks, `AsyncFd`, `8 MiB` buffers) + `#[cfg(not(target_os = "macos"))]` portable `quinn-udp` standard-UDP fallback |
 | `src/identity.rs` | Random Ed25519 identity generator, byte-exact 249-byte Solana X.509 cert + 48-byte PKCS#8 key, X25519-only `ring` TLS 1.3 provider, ALPN `solana-tpu`, SNI `{ip}.{port}.sol` |
 | `src/quic.rs` | `JetQuicPool` (`send_fairness(false)`, GSO enabled, wait-free `ArcSwap` warm-connection snapshots, fire-and-forget `open_uni` -> `write_chunk` -> `finish`) and `MockTpuValidator` |
 | `src/txv1.rs` | SIMD-0296 / SIMD-0385 `txv1` serializer & parser (`<= 4,096 B`), parallel `rayon` batch signing, Ed25519 signature verifier, length-prefixed bundle loader |
 | `src/rpc_control.rs` | Background read-only JSON-RPC control plane (`getClusterNodes`, `getSlot`, `getSlotLeaders`, `getLatestBlockhash`), `ArcSwap` topology publishing, leader pre-warming |
 | `src/filter.rs` | `TxAllowlistFilter` (`txv1` + legacy parser, `v0` ALT reject, IQLabs-only program check, `ed25519-dalek` verify, `post_chunk` metadata extractor) and `RecentSigDedup` |
-| `src/relay.rs` | `RelayServer` HTTP/1.1 listener (`httparse`), `GET /health`, `POST /tpu/blast`, `ChunkStageStore` bounded atomic staging, `LocalMock` / `MainnetDryRun` / `MainnetLive` / loopback `SurfpoolRpc` backends |
+| `src/relay.rs` | `RelayServer` HTTP/1.1 listener (`httparse`), `GET /health`, `POST /tpu/blast`, `ChunkStageStore` bounded atomic staging, `Ctrl+C` / `SIGTERM` graceful shutdown with tracked `JoinSet` in-flight connection drain, and `LocalMock` / `MainnetDryRun` / `MainnetLive` / loopback `SurfpoolRpc` backends |
 | `src/bench.rs` | Local end-to-end 4 KB `txv1` QUIC benchmark and direct `sendmsg_x` vs POSIX `sendmsg` syscall comparison |
 | `tests/relay_filter_and_http.rs` | Integration tests for program allowlist, `v0` ALT rejection, Ed25519 tamper rejection, dedup TTL, bounded disk staging, loopback Surfpool guard, HTTP error codes |
 | `tests/safety_and_bench.rs` | Integration tests for `--confirm-mainnet-send` fail-closed gate, `msghdr_x` ABI layout, local QUIC benchmark verification |
@@ -163,12 +163,16 @@ Error status codes (JSON body `{ ok: false, error, rejected_index, reason, progr
 
 ## 7. Trade-Offs & Open Engineering Items (Rule #5)
 
-Every known pre-production caveat is called out here before deploying `sol-quic-jet` as a shared sidecar:
+Resolved pre-production hardening items:
 
-1. **macOS-only UDP transport (`src/macos_udp.rs`):** `src/macos_udp.rs` links directly against Darwin private `sendmsg_x` / `recvmsg_x` and checks ARM64 `msghdr_x` size/alignment at compile time. Before compiling on Linux gateway hosts, gate `MacOsBatchUdpSocket` behind `#[cfg(target_os = "macos")]` and fall back to standard cross-platform `quinn-udp` (`sendmmsg` / GSO) on non-macOS targets. (Note: `vibestack-rust` already uses cross-platform `quinn-udp` in-process.)
-2. **Hand-rolled HTTP/1.1 lacks graceful connection drain (`src/relay.rs`):** `RelayServer` parses HTTP/1.1 directly over `tokio::net::TcpListener` + `httparse` and spawns detached `handle_connection` tasks. `RelayServer::shutdown()` stops the accept loop and closes the QUIC pool immediately without awaiting active in-flight HTTP requests; production deployments behind rolling restarts should track active connection tasks with a bounded drain timeout (or front with `hyper` / `axum`).
-3. **Contract v2 staging discriminator (`src/filter.rs`):** `extract_post_chunk_meta` currently matches only legacy `post_chunk(String)` (`[209, 8, 101, 123, 165, 205, 108, 54]`). Once Contract v2 `post_chunk_bytes(Vec<u8>)` (`[196, 202, 112, 144, 71, 254, 153, 200]`) is live, add its discriminator so binary chunks stage identically.
-4. **Loopback binding behind `iq-gateway`:** `src/relay.rs` sets `Access-Control-Allow-Origin: *` and enforces per-process concurrency (`max_inflight_requests = 16`), not per-IP rate limiting. For public production deployment, keep `--bind 127.0.0.1:4899` behind `iq-gateway` (`IQ_TPU_RELAY_URL`) or a reverse proxy that terminates TLS and applies edge IP throttling.
+1. **Cross-platform UDP portability (`src/macos_udp.rs`) [RESOLVED]:** Darwin `sendmsg_x` / `recvmsg_x`, `msghdr_x` ABI assertions, and macOS-only `setsockopt` flags are now gated behind `#[cfg(target_os = "macos")]` (keeping the Darwin fast path 100% intact). Non-macOS targets (`#[cfg(not(target_os = "macos"))]`) compile cleanly with zero Darwin symbols using a portable `StandardUdpSocket` fallback backed by `quinn`'s `TokioRuntime::wrap_udp_socket` (`quinn-udp` with Linux `sendmmsg` / GSO) and standard `UdpSocket` datagram I/O, unit-tested directly alongside the Darwin path.
+2. **Graceful shutdown & bounded in-flight connection drain (`src/relay.rs`) [RESOLVED]:** `RelayServer` now tracks all active HTTP/1.1 connections in a `tokio::task::JoinSet`, handles `tokio::signal::ctrl_c()` (plus Unix `SIGTERM`) via `serve_until_shutdown`, closes the listener and idle keep-alive sockets immediately on shutdown, advertises `Connection: close` to active requests, and awaits in-flight request completion up to a bounded drain timeout (`DEFAULT_SHUTDOWN_DRAIN_TIMEOUT = 10s`, configurable via `shutdown_with_timeout`) before tearing down the QUIC pool.
+
+Remaining open engineering caveats before deploying `sol-quic-jet` as a shared production sidecar:
+
+3. **Linux host execution check:** The `StandardUdpSocket` fallback is compile-checked and unit-tested on macOS (`portable_standard_udp_fallback_roundtrips_and_implements_async_udp_socket`), and contains zero Darwin symbols, but full `cargo test --release` on an actual Linux runner (verifying `quinn-udp` `sendmmsg` / GSO throughput on the target kernel) should still be run in Linux CI before Linux production rollout.
+4. **Contract v2 staging discriminator (`src/filter.rs`):** `extract_post_chunk_meta` currently matches only legacy `post_chunk(String)` (`[209, 8, 101, 123, 165, 205, 108, 54]`). Once Contract v2 `post_chunk_bytes(Vec<u8>)` (`[196, 202, 112, 144, 71, 254, 153, 200]`) is live, add its discriminator so binary chunks stage identically.
+5. **Loopback binding behind `iq-gateway`:** `src/relay.rs` sets `Access-Control-Allow-Origin: *` and enforces per-process concurrency (`max_inflight_requests = 16`), not per-IP rate limiting. For public production deployment, keep `--bind 127.0.0.1:4899` behind `iq-gateway` (`IQ_TPU_RELAY_URL`) or a reverse proxy that terminates TLS and applies edge IP throttling.
 
 ---
 

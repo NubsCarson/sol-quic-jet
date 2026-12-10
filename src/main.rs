@@ -630,30 +630,10 @@ async fn run_relay(cfg: RelayConfig) -> Result<()> {
     }
     println!("Endpoints          : GET /health, POST /tpu/blast (octet-stream | json), OPTIONS *");
 
-    wait_for_shutdown_signal().await;
-    println!("Shutting down sol-quic-jet relay...");
-    server.shutdown().await;
+    let report = server.serve_until_shutdown().await;
+    println!(
+        "Shut down sol-quic-jet relay (drained_connections={}, aborted_connections={}, timed_out={}).",
+        report.drained_connections, report.aborted_connections, report.timed_out
+    );
     Ok(())
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 
 use crate::filter::{
     DEFAULT_DEDUP_MAX_ENTRIES, DEFAULT_DEDUP_TTL, FilterRejectReason, PostChunkMeta,
@@ -40,6 +41,40 @@ pub const DEFAULT_STAGE_MAX_FILES: usize = 20_000;
 
 /// Default maximum total bytes staged on disk (128 MiB) when `--stage-dir` is enabled.
 pub const DEFAULT_STAGE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Default bounded wait duration for draining active in-flight HTTP connections on shutdown.
+pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Summary returned after graceful relay shutdown and bounded connection drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownDrainReport {
+    pub drained_connections: usize,
+    pub aborted_connections: usize,
+    pub timed_out: bool,
+}
+
+/// Wait for OS shutdown signal (`Ctrl+C` / `SIGINT`, plus `SIGTERM` on Unix).
+pub async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
 
 /// Strictly validate that a `--surfpool-rpc` URL points ONLY to local loopback HTTP.
 pub fn validate_loopback_surfpool_url(raw_url: &str) -> Result<String> {
@@ -655,7 +690,7 @@ struct BlastJsonRequest {
 pub struct RelayServer {
     state: Arc<RelayState>,
     shutdown_tx: watch::Sender<bool>,
-    accept_handle: tokio::task::JoinHandle<()>,
+    accept_handle: tokio::task::JoinHandle<JoinSet<()>>,
     control_plane_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -812,20 +847,23 @@ impl RelayServer {
         let accept_state = state.clone();
         let mut accept_shutdown = shutdown_rx;
         let accept_handle = tokio::spawn(async move {
+            let mut conns: JoinSet<()> = JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = accept_shutdown.changed() => {
-                        if *accept_shutdown.borrow() {
+                    res = accept_shutdown.changed() => {
+                        if res.is_err() || *accept_shutdown.borrow() {
                             break;
                         }
                     }
+                    Some(_) = conns.join_next(), if !conns.is_empty() => {}
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
                                 let _ = stream.set_nodelay(true);
                                 let conn_state = accept_state.clone();
-                                tokio::spawn(async move {
-                                    handle_connection(stream, conn_state).await;
+                                let conn_shutdown = accept_shutdown.clone();
+                                conns.spawn(async move {
+                                    handle_connection(stream, conn_state, conn_shutdown).await;
                                 });
                             }
                             Err(e) => {
@@ -836,6 +874,8 @@ impl RelayServer {
                     }
                 }
             }
+            drop(listener);
+            conns
         });
 
         Ok(Self {
@@ -914,10 +954,45 @@ impl RelayServer {
         }
     }
 
-    /// Gracefully stop HTTP listener, background control plane, QUIC pool, and mock validators.
-    pub async fn shutdown(self) {
+    /// Wait for `Ctrl+C` / `SIGTERM`, stop accepting new connections, and drain active
+    /// in-flight HTTP connections with `DEFAULT_SHUTDOWN_DRAIN_TIMEOUT`.
+    pub async fn serve_until_shutdown(self) -> ShutdownDrainReport {
+        wait_for_shutdown_signal().await;
+        self.shutdown().await
+    }
+
+    /// Gracefully stop HTTP listener, drain active in-flight connections with the default
+    /// bounded timeout (`DEFAULT_SHUTDOWN_DRAIN_TIMEOUT`), then tear down control plane,
+    /// QUIC pool, and mock validators.
+    pub async fn shutdown(self) -> ShutdownDrainReport {
+        self.shutdown_with_timeout(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT)
+            .await
+    }
+
+    /// Gracefully stop accepting new connections and wait up to `drain_timeout` for active
+    /// in-flight HTTP connections to complete before closing the QUIC pool and mock validators.
+    pub async fn shutdown_with_timeout(self, drain_timeout: Duration) -> ShutdownDrainReport {
         let _ = self.shutdown_tx.send(true);
-        let _ = self.accept_handle.await;
+        let mut drained_connections = 0usize;
+        let mut aborted_connections = 0usize;
+        let mut timed_out = false;
+
+        if let Ok(mut conns) = self.accept_handle.await {
+            let drain_result = tokio::time::timeout(drain_timeout, async {
+                while conns.join_next().await.is_some() {
+                    drained_connections += 1;
+                }
+            })
+            .await;
+
+            if drain_result.is_err() {
+                timed_out = true;
+                aborted_connections = conns.len();
+                conns.abort_all();
+                while conns.join_next().await.is_some() {}
+            }
+        }
+
         if let Some(bg) = self.control_plane_handle {
             let _ = bg.await;
         }
@@ -928,6 +1003,12 @@ impl RelayServer {
             for v in validators {
                 v.shutdown();
             }
+        }
+
+        ShutdownDrainReport {
+            drained_connections,
+            aborted_connections,
+            timed_out,
         }
     }
 }
@@ -949,11 +1030,26 @@ enum ReadRequestError {
     Io,
 }
 
-async fn handle_connection(mut stream: TcpStream, state: Arc<RelayState>) {
+async fn handle_connection(
+    mut stream: TcpStream,
+    state: Arc<RelayState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let mut buf = Vec::with_capacity(4096);
 
     loop {
-        let req = match read_http_request(&mut stream, &mut buf, state.max_body_bytes).await {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let req = match read_http_request(
+            &mut stream,
+            &mut buf,
+            state.max_body_bytes,
+            &mut shutdown_rx,
+        )
+        .await
+        {
             Ok(req) => req,
             Err(ReadRequestError::Eof | ReadRequestError::Timeout | ReadRequestError::Io) => break,
             Err(ReadRequestError::HeadersTooLarge) => {
@@ -1015,13 +1111,14 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<RelayState>) {
             ),
         };
 
-        if write_http_response(&mut stream, status, resp_body.as_deref(), req.keep_alive)
+        let keep_alive = req.keep_alive && !*shutdown_rx.borrow();
+        if write_http_response(&mut stream, status, resp_body.as_deref(), keep_alive)
             .await
             .is_err()
         {
             break;
         }
-        if !req.keep_alive {
+        if !keep_alive {
             break;
         }
     }
@@ -1031,6 +1128,7 @@ async fn read_http_request(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     max_body_bytes: usize,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<ParsedHttpRequest, ReadRequestError> {
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1040,17 +1138,36 @@ async fn read_http_request(
             return Err(ReadRequestError::HeadersTooLarge);
         }
         let mut tmp = [0u8; 4096];
-        let n = match tokio::time::timeout(HEADER_READ_TIMEOUT, stream.read(&mut tmp)).await {
-            Ok(Ok(0)) => {
-                return Err(if buf.is_empty() {
-                    ReadRequestError::Eof
-                } else {
-                    ReadRequestError::BadRequest("unexpected EOF while reading HTTP headers")
-                });
+        let n = if buf.is_empty() {
+            if *shutdown_rx.borrow_and_update() {
+                return Err(ReadRequestError::Eof);
             }
-            Ok(Ok(n)) => n,
-            Ok(Err(_)) => return Err(ReadRequestError::Io),
-            Err(_) => return Err(ReadRequestError::Timeout),
+            let mut deadline = std::pin::pin!(tokio::time::sleep(HEADER_READ_TIMEOUT));
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return Err(ReadRequestError::Eof);
+                    }
+                    continue;
+                }
+                _ = &mut deadline => return Err(ReadRequestError::Timeout),
+                res = stream.read(&mut tmp) => match res {
+                    Ok(0) => return Err(ReadRequestError::Eof),
+                    Ok(n) => n,
+                    Err(_) => return Err(ReadRequestError::Io),
+                },
+            }
+        } else {
+            match tokio::time::timeout(HEADER_READ_TIMEOUT, stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => {
+                    return Err(ReadRequestError::BadRequest(
+                        "unexpected EOF while reading HTTP headers",
+                    ));
+                }
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) => return Err(ReadRequestError::Io),
+                Err(_) => return Err(ReadRequestError::Timeout),
+            }
         };
         buf.extend_from_slice(&tmp[..n]);
     };

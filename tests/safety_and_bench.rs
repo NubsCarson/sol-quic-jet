@@ -48,11 +48,14 @@ async fn local_4kb_quic_bench_exceeds_300_tps_and_batches_syscalls() {
         "expected >= 300 TPS, got {:.1}",
         report.unique_tps
     );
+    assert_eq!(report.raw_syscall.batch_sent, 4096);
+    #[cfg(target_os = "macos")]
     assert!(
         report.sender_udp.datagrams_per_syscall() > 1.0,
         "expected sendmsg_x batching > 1.0 datagrams/syscall, got {:.2}",
         report.sender_udp.datagrams_per_syscall()
     );
+    #[cfg(target_os = "macos")]
     assert!(
         report.raw_syscall.syscall_reduction >= 32.0,
         "expected >= 32x raw syscall reduction, got {:.2}x",
